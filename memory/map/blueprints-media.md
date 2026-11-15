@@ -3,7 +3,7 @@
 Part of the HTTP layer; overview and the other blueprints — `blueprints.md`, memory/telegram/research — `blueprints-memory.md`.
 No `url_prefix`, errors `{success,error}` + code. Logic — `services.md`.
 
-last-verified: 2026-10-28 (wave2-recording-calls 4.36.0: recording.py gain/participants/403 bullets only); 2026-10-25 (live-video routes, 4.30.0); 2026-10-21 (mcp-pipeline 4.27.0: transcription.py/audio_library.py/youtube.py re-read, ALL transcription.py line numbers re-swept after the extraction into `transcription_run.py`/`transcript_ai.py`); recording.py section content from 2026-10-20 (its line numbers were dropped, not re-swept); i18n keys `capture.*`/`transcript.*`/`library.*` (`blueprints.md` § i18n)
+last-verified: 2026-11-12 (4.47.0 pointer only); 2026-10-28 (wave2-recording-calls 4.36.0: recording.py gain/participants/403 bullets only); 2026-10-25 (live-video routes, 4.30.0); 2026-10-21 (mcp-pipeline 4.27.0: transcription.py/audio_library.py/youtube.py re-read, ALL transcription.py line numbers re-swept after the extraction into `transcription_run.py`/`transcript_ai.py`); recording.py section content from 2026-10-20 (its line numbers were dropped, not re-swept); i18n keys `capture.*`/`transcript.*`/`library.*` (`blueprints.md` § i18n)
 
 Gated (`approval_gate._D_ROUTES`, runs before the view): `transcription.delete_transcription`, `bulk_delete_transcriptions`,
 `audio_library.delete_audio_download`. Conditional (non-UI only): `transcription.retranscribe_transcription` (would evict a version),
@@ -29,6 +29,8 @@ Gated (`approval_gate._D_ROUTES`, runs before the view): `transcription.delete_t
 - Video (4.10.0): `POST <tid>/analyze-video` (:1876) JSON `{force, method thumbs|bisect, step, min_res, threshold, settle, ignore_regions, max_frames, ocr=true, describe=false, vision_backend local|claude}` -> job `video_analysis`
   (`{job_id}` | `{ready:true}` | `already_running` | 200 `{success:false,error_code:NO_VIDEO}`); `vision_backend` without `describe` = a description request. 4.27.0: a non-UI request that would describe through Claude is gated.
   Reads: `recording-info` :1954, `video` :2001, `keyframes` :2030, `keyframe/<kf_id>` :2062, `frame` :2124 (secrets painted over), `frames` :2136 (<=12), `visual-timeline` :2156, `frames-for-text` :2182, `GET /api/video/search` :2200.
+
+4.47.0: `video_vision.describe_frame` gained `model=`/`prompt=` kwargs (default `None` = unchanged video behaviour, so the analyze-video routes are unaffected). Document pictures are not in this file: `blueprints/documents.py` upload calls `describe_visuals(..., allow_claude=True)` (`:150`) and `reparse_text_filter(db_path, tid)` (`:223`) is shared with the picture pass; see `services-media.md`.
 
 ## audio_library.py (~520) — `/api/audio/*`
 `POST /download` (:55), `GET /downloads` (:119), `DELETE /downloads/<id>` (:331), `PATCH` (:358), `POST /downloads/<id>/restore` (:431), `POST check-duplicate` (:450), `open-explorer/<id>` (:484), `play/<id>` (:513).

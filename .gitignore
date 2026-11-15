@@ -224,3 +224,12 @@ docs/chronicle/*
 # spends most of its checks preventing.
 *.vulyk-new
 .crossgrill/
+
+# Private measurement outputs next to specs (archive content, never committed)
+docs/specs/**/*.local.*
+
+# --- VULYK runtime artifacts (added by install.sh; safe to reorder or annotate) ---
+# Per-machine or derived. Committing any of them creates a second account of
+# something the repository already holds, which is the failure mode the framework
+# spends most of its checks preventing.
+memory/stats/skills.json

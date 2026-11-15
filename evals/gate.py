@@ -41,6 +41,10 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+# `config` loads .env (config.py:24-25); it must come before any app.* import that
+# reads env at import time (app.services.embeddings freezes EMBED_VERSION), or the
+# vector branch searches a stale epoch and returns nothing.
+import config  # noqa: E402,F401
 from app.core import settings as _settings  # noqa: E402
 from app.services import categories as _categories  # noqa: E402
 from evals import golden_io  # noqa: E402

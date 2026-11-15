@@ -55,3 +55,17 @@ def test_unknown_kind_and_url(clock):
     with pytest.raises(ValueError):
         cl.issue("nope")
     assert cl.url_for("mail", "tok", 5050) == "http://127.0.0.1:5050/connect/mail/tok"
+
+
+def test_google_kind_and_state_is_single_use(clock):
+    assert "google" in cl.KINDS
+    cl.remember_state("zz-state-1")
+    assert cl.take_state("zz-state-1") is True
+    assert cl.take_state("zz-state-1") is False
+    assert cl.take_state("never-issued") is False and cl.take_state(None) is False
+
+
+def test_state_expires(clock):
+    cl.remember_state("zz-state-2")
+    clock[0] += 600
+    assert cl.take_state("zz-state-2") is False

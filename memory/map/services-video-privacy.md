@@ -1,6 +1,6 @@
 # services — video timeline, screen secrets, privacy
 
-last-verified: 2026-10-25 (4.31.0 filter_chats; live_frames.py, thumbs_pass start/window); 2026-10-18
+last-verified: 2026-11-12 (4.47.0 video_vision kwargs, compare tool); 2026-10-25 (4.31.0 filter_chats; live_frames.py, thumbs_pass start/window); 2026-10-18
 
 Part of `app/services/*`; hub — [services.md](services.md). Wiki: `docs/wiki/video-timeline-and-screen-secrets.md`;
 measurement and limits — `docs/video-timeline.md`. Video exists only in screen recordings.
@@ -28,6 +28,11 @@ measurement and limits — `docs/video-timeline.md`. Video exists only in screen
   `frames_for_text()`, `search_visual()` (a casefold substring in Python over OCR+description). `TimelineError.code`:
   `NOT_FOUND|NO_VIDEO|BAD_REQUEST|NOT_ANALYZED`. `_live_secret_boxes(video, t, ffmpeg)` (`:208`) → `(boxes, w, h, text)`,
   without OCR `text=None`.
+
+- **video_vision.py** — `describe_frame(image_path, *, backend=None, timeout=None, model=None, prompt=None, max_tokens=None, keep_lines=False)` (`:184`; never raises, `''` on any failure).
+  4.47.0: `model`/`prompt` override one call's model and instruction (`None` = `VISION_MODEL_LOCAL` `qwen2.5vl:7b` / `VISION_MODEL_CLAUDE` `claude-haiku-4-5` and the frame prompt); `max_tokens`/`keep_lines` keep markdown line breaks.
+  Reused by `doc_vision` for document pictures (`services-media.md`); `availability(backend)` -> `(ok, reason)`. `tools/compare_video_vision.py` (4.47.0) compares Haiku 4.5 and 5.5 on `slide|screen_share` keyframes
+  from `video_timeline.render_frame` (secrets painted, no-OCR frames skipped): `--frames N --db <path> [--out report.md | --dry-run]`; read-only, exit 2 without `ANTHROPIC_API_KEY`.
 
 ## live_frames.py (`live-video-frames`, 4.30.0)
 Frames of a recording still running; computed per request from the growing fMP4, nothing stored (no manifest/DB write, no thread).

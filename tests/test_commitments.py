@@ -221,6 +221,31 @@ def test_dedup_marks_repeats_keeps_latest(db: str):
     assert keep["transcription_id"] == 1, "the task from the fresher meeting stays canonical"
 
 
+def test_dedup_stem_groups_inflected_forms_only_when_asked(db: str):
+    _seed(db, [
+        {"task": "Відправити договори партнерам", "owner_name": "Адам", "tid": 2},
+        {"task": "Відправити договір партнерові", "owner_name": "Адам", "tid": 1},
+    ])
+    assert cm.dedup(db, dry_run=True)["groups"] == 0
+    res = cm.dedup(db, dry_run=True, stem=5)
+    assert res["groups"] == 1 and res["marked"] == 1
+    with get_db_connection(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM action_items "
+                            "WHERE dup_of IS NOT NULL").fetchone()[0] == 0, "dry run writes nothing"
+
+
+def test_dedup_samples_caps_returned_groups(db: str):
+    rows = []
+    for n in range(4):
+        task = f"Підготувати звіт номер{n} для фонду"
+        rows += [{"task": task, "owner_name": "Адам", "tid": 2},
+                 {"task": task, "owner_name": "Адам", "tid": 1}]
+    _seed(db, rows)
+    assert len(cm.dedup(db, dry_run=True)["samples"]) == 4
+    res = cm.dedup(db, dry_run=True, samples=2)
+    assert res["groups"] == 4 and len(res["samples"]) == 2
+
+
 def test_mark_stale_skips_future_deadline(db: str):
     _seed(db, [
         {"task": "Стара забута", "due": "завтра", "tid": 2},

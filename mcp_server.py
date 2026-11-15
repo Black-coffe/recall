@@ -690,6 +690,13 @@ _TOOL_CLASS.update({
     "recording_cancel_own": _entry("D", "recording", ("session_id",)),
     "get_copilot_timeline": _r("copilot"),
 })
+# watched folders (watched-folders): pause, direction, the Claude switch and "sync now" stay in the UI.
+# `path` is echoed as `folder` is for document_import_folder; paid and open-world when `enrich` is on.
+_TOOL_CLASS.update({
+    "list_watched_folders": _r("metadata"),
+    "watched_folder": _entry("D", "intake", ("action", "path", "category_id", "enrich", "folder_id"),
+                             open_world=True, paid=True),
+})
 # One call changes at most this many ids (tasks, records, speakers); more is BULK_LIMIT before any HTTP.
 _AGENT_BULK_MAX = 5
 # Writes that the `read` profile still registers (unless RECALL_MCP_READONLY is on).
@@ -1006,7 +1013,9 @@ def list_comments(target_type: Optional[str] = None, target_id: Optional[str] = 
 def search_archive(query: str, top_k: int = 8,
                    category_id: Optional[int] = None, tags: Optional[str] = None,
                    since: Optional[str] = None, until: Optional[str] = None,
-                   explain: bool = False, max_tokens: int = DEFAULT_MAX_TOKENS) -> dict:
+                   explain: bool = False, max_tokens: int = DEFAULT_MAX_TOKENS,
+                   queries: Optional[list[str]] = None,
+                   exclude_chunk_ids: Optional[list[int]] = None) -> dict:
     """Hybrid (e5 vector + FTS5 BM25) search over the WHOLE archive of calls/documents/
     Telegram. Returns chunks with provenance (source, date, speaker, timecode/page,
     transcription_id, chunk_id) and relevance. category_id — narrow to a direction.
@@ -1019,6 +1028,11 @@ def search_archive(query: str, top_k: int = 8,
 
     tags — tag names separated by commas (OR); together with category_id — intersection (AND).
     since/until — ISO date on the meeting date, both bounds inclusive.
+
+    queries — up to 3 extra phrasings of the same need (other languages uk/ru/en, synonyms,
+    other wording), fused with `query` into ONE ranking; FTS has no stemmer, so this is how to
+    reach inflections and other languages. exclude_chunk_ids — chunk_ids already seen: a
+    follow-up round returns only new chunks and still fills top_k.
 
     The results may contain chunks with `source_type='comment'` — these are the owner's comments
     about a record (clarifications/corrections/emphases), not lines from the conversation. They have
@@ -1056,6 +1070,10 @@ def search_archive(query: str, top_k: int = 8,
         params["until"] = until
     if explain:
         params["explain"] = True
+    if queries:
+        params["alt"] = [str(x) for x in queries]
+    if exclude_chunk_ids:
+        params["exclude"] = ",".join(str(int(x)) for x in exclude_chunk_ids)
     res = _api("GET", "/api/memory/search", params=params)
     # on-screen text (speaker='екран') goes through the private filter (mcp-visual-privacy)
     chunks, hidden = _privacy.filter_screen_chunks(DB_PATH, res.get("chunks") or [])
@@ -1065,6 +1083,8 @@ def search_archive(query: str, top_k: int = 8,
         "count": len(chunks),
         "chunks": chunks,
     }
+    if res.get("variants"):
+        out["variants"] = res["variants"]
     if hidden:
         out["private_hidden"] = hidden
     return _fit_chunks(out, max_tokens)
@@ -1244,9 +1264,12 @@ def get_transcript(transcription_id: int, include_segments: bool = False,
             thread = _email_thread(conn, r["id"])
         attached_to = _attached_to(conn, r["id"]) if r["source_type"] != "email" else []
         calendar_event = _calendar_event_of(conn, r["id"])
+        watched_file = _watched_file_of(conn, r["id"])
     d = _row(r)
     if calendar_event:
         d["calendar_event"] = calendar_event
+    if watched_file:
+        d["watched_file"] = watched_file
     d["display_name"] = record_meta.display_name(d)
     if email_block:
         d["email"] = email_block
@@ -1980,35 +2003,18 @@ def list_calendar_events(start: Optional[str] = None, end: Optional[str] = None,
         sources = calendar_ics.list_sources(DB_PATH, check_keyring=False)   # never read the secret here
     except sqlite3.OperationalError:
         return _err("UNAVAILABLE", "The calendar tables are missing: start Recall once to migrate the DB.")
-    bound: dict = {}
-    ids = [e["id"] for e in events]
-    with get_db_connection(DB_PATH) as conn:
-        for i in range(0, len(ids), 500):
-            chunk = ids[i:i + 500]
-            for r in conn.execute(
-                    "SELECT calendar_event_id, MIN(id) AS tid FROM transcriptions "
-                    f"WHERE deleted_at IS NULL AND calendar_event_id IN ({','.join('?' * len(chunk))}) "
-                    "GROUP BY calendar_event_id", chunk):
-                bound[r["calendar_event_id"]] = r["tid"]
     try:
-        private = _privacy.private_tids(DB_PATH, list(bound.values()))
-        words = _privacy.stop_words()
+        kept, hidden = _privacy.filter_events(events, db_path=DB_PATH)
     except _privacy.PrivacyError:
         logger.warning("list_calendar_events: privacy check failed - hiding every event", exc_info=True)
         return {"events": [], "hidden": len(events), "privacy_check_failed": True, "window": window}
-    out, hidden = [], 0
-    for e in events:
-        tid = bound.get(e["id"])
-        if (tid is not None and tid in private) or _privacy.has_stop_word(e["title"], words):
-            hidden += 1
-            continue
-        out.append({
-            "event_id": e["id"], "title": e["title"], "start": e["start"], "end": e["end"],
-            "all_day": e["all_day"], "status": e["status"], "source": e["source_label"],
-            "attendees": [a.get("name") or a.get("email") for a in e["attendees"]
-                          if a.get("name") or a.get("email")],
-            "transcription_id": tid,
-        })
+    out = [{
+        "event_id": e["id"], "title": e["title"], "start": e["start"], "end": e["end"],
+        "all_day": e["all_day"], "status": e["status"], "source": e["source_label"],
+        "attendees": [a.get("name") or a.get("email") for a in e["attendees"]
+                      if a.get("name") or a.get("email")],
+        "transcription_id": e["transcription_id"],
+    } for e in kept]
     return {"events": out[:limit], "truncated": len(out) > limit, "hidden": hidden, "window": window,
             "sources": [{"label": s["label"], "last_sync_at": s["last_sync_at"],
                          "last_error": s["last_error"], "events_seen": s["events_seen"],
@@ -2080,8 +2086,25 @@ def _calendar_event_of(conn, transcription_id: int) -> Optional[dict]:
             "attendees": [p.get("name") or p.get("email") for p in people if p.get("name") or p.get("email")]}
 
 
+def _watched_file_of(conn, transcription_id: int) -> Optional[dict]:
+    """watched-folders: the folder file a record is tracked from (only a `synced` row marks a record)."""
+    try:
+        r = conn.execute(
+            "SELECT w.path, f.rel_path, f.missing_since FROM watched_files f "
+            "JOIN watched_folders w ON w.id = f.folder_id "
+            "WHERE f.transcription_id = ? AND f.status = 'synced' ORDER BY f.id LIMIT 1",
+            (int(transcription_id),)).fetchone()
+    except sqlite3.OperationalError:
+        return None                        # a DB from before v63
+    if r is None:
+        return None
+    return {"folder_path": r["path"], "rel_path": r["rel_path"],
+            "original_missing": r["missing_since"] is not None, "missing_since": r["missing_since"]}
+
+
 @_tool
-def list_pipe_runs(pipe: Optional[str] = None, limit: int = 20) -> dict:
+def list_pipe_runs(pipe: Optional[str] = None, limit: int = 20,
+                   include_text: bool = False) -> dict:
     """History of scheduled pipes (K4): briefs that Recall itself sends to the Telegram bot.
 
     Pipes: `weekly-digest` (digest, Mon 9:00), `dropped-commitments` (forgotten promises,
@@ -2090,11 +2113,13 @@ def list_pipe_runs(pipe: Optional[str] = None, limit: int = 20) -> dict:
     manual), `status` (ok | skipped — empty | blocked — the private filter
     stopped it | error | running), `rendered_by` (claude | plain — a simple list,
     the reason in `error`), `cost_usd`, `chars`. Answers "did the digest arrive" and
-    "why is the bot silent". The history does not store brief texts."""
+    "why is the bot silent". `include_text=True` adds `text`: the brief exactly as sent
+    (ok runs only; other runs and older ones have null)."""
     from app.services import pipes
     limit = max(1, min(int(limit), 200))
     try:
-        return {"runs": pipes.list_runs(DB_PATH, pipe=pipe, limit=limit)}
+        return {"runs": pipes.list_runs(DB_PATH, pipe=pipe, limit=limit,
+                                        include_text=bool(include_text))}
     except sqlite3.OperationalError:
         return {"runs": [], "reason": "table pipe_runs does not exist yet — Recall has not been run since K4"}
 
@@ -3770,6 +3795,49 @@ def settings_remove_anthropic_key() -> dict:
     return _gated("settings_remove_anthropic_key", "DELETE", "/api/settings/anthropic-key")
 
 
+_WATCH_ROUTE = "/api/settings/watch-folders"
+_WATCH_ACTIONS = ("add", "remove")
+
+
+@_tool
+def list_watched_folders() -> dict:
+    """Watched folders: local directories Recall keeps in step with the archive. Per folder: path,
+    direction (`category_id`), the Claude switch (`enrich`), `enabled`, `status`
+    (new|ok|unavailable|error), `last_error_code`, last scan, `pending` and `counts` (tracked, synced,
+    linked, missing = original gone, waiting, skipped, cloud_only, errors, owner_deleted); plus the
+    allowed `roots` (RECALL_IMPORT_ROOTS), `poller_running` and the `settings` (poll minutes, size cap,
+    files per pass, settle seconds). Never file names or text. Read-only; changing a folder is
+    `watched_folder`, pause, direction, the Claude switch and "sync now" are in the Recall UI."""
+    return _api("GET", _WATCH_ROUTE)
+
+
+@_tool
+def watched_folder(action: str, path: Optional[str] = None, category_id: Optional[int] = None,
+                   enrich: bool = False, folder_id: Optional[int] = None) -> dict:
+    """Put a folder on watch or take it off. DESTRUCTIVE class: the owner confirms in a Windows
+    dialog. Actions:
+    - add(path, category_id?, enrich?): the folder (subfolders included) must lie inside
+      RECALL_IMPORT_ROOTS and must not overlap a watched one (WATCH_FOLDER_OVERLAP + `conflict`);
+      its documents are then read continuously into the direction `category_id`. enrich=true sends
+      every new or changed file to Claude (PAID); it can be set here only at add time. The first pass
+      starts by itself.
+    - remove(folder_id): stop watching; every record stays in the archive, no file is touched.
+    Recall only reads a watched folder. See `list_watched_folders` for ids and state."""
+    if _WRITE_DISABLED:
+        return _readonly_error()
+    if action not in _WATCH_ACTIONS:
+        return _bad_action("watched_folder", action, _WATCH_ACTIONS)
+    if action == "add":
+        if not isinstance(path, str) or not path.strip():
+            return _err("INVALID_ARGUMENT", "add needs path (a folder inside RECALL_IMPORT_ROOTS).")
+        body = {"path": path, "category_id": category_id, "enrich": bool(enrich)}
+        return _done(_gated("watched_folder", "POST", _WATCH_ROUTE, body, timeout=60.0))
+    err = _missing(action, folder_id=folder_id)
+    if err:
+        return err
+    return _done(_gated("watched_folder", "DELETE", f"{_WATCH_ROUTE}/{int(folder_id)}", timeout=60.0))
+
+
 # ---- archive organisation (mcp-archive-org) -------------------------------------------------
 # W tools go through `_api(write=True)` (the app marks every row they write `source='mcp'`), D tools
 # through `_gated` (the owner presses «Yes» in a Windows dialog first). No SQLite write here.
@@ -5013,7 +5081,7 @@ _ABOUT_PROXY = (
     "document_import_folder", "document_reparse", "telegram_chats", "telegram", "telegram_enable_chat",
     "telegram_repair_preview", "telegram_backfill", "automation_status", "pipes",
     "recording_devices", "recording", "copilot", "recording_stop", "recording_cancel_own",
-    "get_copilot_timeline", "get_meeting_brief", "live_missed",
+    "get_copilot_timeline", "get_meeting_brief", "live_missed", "list_watched_folders", "watched_folder",
 )
 
 
@@ -5113,7 +5181,8 @@ def about() -> str:
         "back FREE (`cached: true`), nothing is ever forced. PAID: `transcript_ai`, `document_ingest` (20 a day "
         "together), `transcribe` (enrichment follows when a key is set), `document_import_folder`, "
         "`document_reparse`. `models(download|check_updates)` (two a day), `system_diagnostics()` (a zip "
-        "under logs/diagnostics, once per 10 min).\n"
+        "under logs/diagnostics, once per 10 min). Watched folders: `list_watched_folders` (state and counts, "
+        "never file names); `watched_folder(add|remove)` asks the owner.\n"
         "11. **Telegram and automation:** `telegram_chats(scope=monitored|dialogs)` — the chats (private ones "
         "are never shown); `telegram(set_category|set_tags|disable_chat)` (a move out of a private direction is "
         "refused); `telegram_enable_chat` and `telegram_backfill(mode=history|repair)` ask the owner; "
@@ -5150,7 +5219,7 @@ def about() -> str:
         "**Destructive tools** (`recall/class` D: `mailbox_backfill`, `mailbox_label_enrich`, "
         "`mailbox_disconnect`, `settings_remove_anthropic_key`, `taxonomy_delete`, `taxonomy_merge`, "
         "`speaker_merge`, `speaker_delete`, `transcript_delete`, `enrich_backfill`, `document_import_folder`, `document_reparse`, `telegram_enable_chat`, "
-        "`telegram_backfill`, `recording_stop`, `recording_cancel_own`) run only after the owner presses «Yes» in a "
+        "`telegram_backfill`, `recording_stop`, `recording_cancel_own`, `watched_folder`) run only after the owner presses «Yes» in a "
         "Windows dialog that Recall itself raises; a denial is final, do not retry it on your own. Settings: "
         "`settings(set, key=ui_lang|copilot_enabled, value)`, `settings(test_anthropic_key)`.\n\n"
         "**Direction (ADR-042):** MCP is moving from read-first to the full function of the Recall UI, "

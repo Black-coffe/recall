@@ -14,12 +14,14 @@ from app.db.connection import get_db_connection
 from app.db.migrations import init_database
 from app.services import brief_actions as ba
 from app.services import categories as cats
-from app.services import commitments, pipes, pipes_cards
+from app.services import commitments, miniapp, pipes, pipes_cards, task_deck
 from app.services.pipes import run_pipe
 
 CHAT = "777"
 NOW = datetime(2026, 10, 27, 9, 0)
 TODAY = NOW.date()
+ADDRESS_OK = {"ok": True, "url": "https://recall.test/tg/app", "reason": None, "step": None}
+ADDRESS_BAD = {"ok": False, "url": None, "reason": "not_https", "step": 2}
 
 
 class Fake:
@@ -48,6 +50,7 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_CHAT_ID", CHAT)
     monkeypatch.setenv("RECALL_PUBLIC_URL", "https://recall.test")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(miniapp, "check_address", lambda **kw: dict(ADDRESS_OK))
     ba._KEYBOARDS.clear()
     yield
     ba._KEYBOARDS.clear()
@@ -106,48 +109,72 @@ def _pipe():
 
 # ------------------------------------------------------------- the tool
 
-def test_tool_expires_first_then_selects_ten_in_queue_order_without_hidden(db):
+def test_tool_expires_first_then_builds_the_deck_without_hidden(db):
     _seed_queue(db)
     _add(db, 50, "Стара пропозиція", shown=(NOW - timedelta(days=4)).isoformat())
     res = pipes.TOOLS["task_proposals"](db, NOW)
-    assert res["expired"] == 1
     assert [(r["item_id"], r["source"]) for r in _events(db, "expire")] == [(50, "system")]
+    assert "items" not in res and res["day"] == TODAY.isoformat()
+    assert res["total"] == 10 and res["kinds"] == {"proposal": 10}
+    assert res["queued"] == 2 and res["hidden"] >= 2
+    assert res["address"] == ADDRESS_OK
     expected = [r["id"] for r in commitments.proposal_queue(db, limit=100)
                 if r["id"] not in (1, 2)][:10]
-    assert [it["id"] for it in res["items"]] == expected
-    assert len(res["items"]) == 10 and 1 not in expected and 2 not in expected
-    assert res["queued"] == 14 and res["hidden"] == 2
+    deck = task_deck.build_deck(db, today=TODAY)
+    assert [c["item_id"] for c in deck["cards"]] == expected
+
+
+def test_expired_count_reaches_the_daily_message(db):
+    _add(db, 7, "Свіжа пропозиція")
+    _add(db, 50, "Стара пропозиція", shown=(NOW - timedelta(days=4)).isoformat())
+    res = pipes.TOOLS["task_proposals"](db, NOW)
+    assert res.get("expired") == 1, "the daily message lost the expired count"
+    line = pipes_cards._t("proposals.expired", n=1)
+    title = pipes_cards.title_for(["task_proposals"])
+    for deck in ({"address": dict(ADDRESS_OK)}, {"address": dict(ADDRESS_BAD)}, None):
+        text, _ = pipes_cards.render(title, {"task_proposals": res}, db_path=db, today=TODAY,
+                                     deck=deck)
+        assert line in text, "the daily message lost the expired count"
+    quiet = dict(res, expired=0)
+    text, _ = pipes_cards.render(title, {"task_proposals": quiet}, db_path=db, today=TODAY)
+    assert pipes_cards._t("proposals.expired", n=0) not in text
 
 
 def test_tool_without_action_items_is_not_collected(tmp_path):
     path = str(tmp_path / "empty.db")
     sqlite3.connect(path).close()
     res = pipes.TOOLS["task_proposals"](path, NOW)
-    assert res["reason"] and res["items"] == []
+    assert res["reason"] and res["total"] == 0
     assert pipes.not_collected({"task_proposals": res})
 
 
 # ------------------------------------------------------------- run_pipe
 
-def test_run_marks_shown_only_rendered_ids_after_delivery(db):
+def test_summary_delivery_marks_nothing_shown(db):
     _seed_queue(db)
     sent = []
     res = run_pipe(_pipe(), db_path=db, deliver=lambda t, **kw: sent.append((t, kw)), now=NOW,
                    buttons=True)
     assert res["status"] == "ok" and res["rendered_by"] == "plain"
-    rows = sent[0][1]["reply_markup"]["inline_keyboard"]
-    ids = [int(r[0]["callback_data"].split(":")[2]) for r in rows]
-    assert len(ids) == 10
-    assert _shown(db) == set(ids)
-    assert sorted(r["item_id"] for r in _events(db, "show")) == sorted(ids)
+    assert sent[0][1]["reply_markup"] == ba.open_keyboard("https://recall.test/tg/app")
+    assert _shown(db) == set() and _events(db, "show") == []
+
+
+def test_chat_fallback_marks_only_the_first_card_shown_after_delivery(db, monkeypatch):
+    monkeypatch.setattr(miniapp, "check_address", lambda **kw: dict(ADDRESS_BAD))
+    _seed_queue(db)
+    sent = []
+    res = run_pipe(_pipe(), db_path=db, deliver=lambda t, **kw: sent.append((t, kw)), now=NOW,
+                   buttons=True)
+    assert res["status"] == "ok"
+    first = int(sent[0][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].split(":")[2])
+    assert _shown(db) == {first}
+    assert [r["item_id"] for r in _events(db, "show")] == [first]
     assert {r["source"] for r in _events(db, "show")} == {"bot"}
-    # Same day again: the same unpressed cards, no new show events.
-    sent2 = []
-    run_pipe(_pipe(), db_path=db, deliver=lambda t, **kw: sent2.append((t, kw)), now=NOW,
+    # Same day again: the same first card, no new show event.
+    run_pipe(_pipe(), db_path=db, deliver=lambda t, **kw: sent.append((t, kw)), now=NOW,
              buttons=True)
-    rows2 = sent2[0][1]["reply_markup"]["inline_keyboard"]
-    assert [int(r[0]["callback_data"].split(":")[2]) for r in rows2] == ids
-    assert len(_events(db, "show")) == 10
+    assert len(_events(db, "show")) == 1
 
 
 def test_failed_delivery_and_cli_mark_nothing(db):
@@ -179,7 +206,8 @@ def test_skip_if_empty_and_hidden_only_is_not_skipped(db):
 
 
 def test_leaked_stop_word_blocks_the_send(db, monkeypatch):
-    _seed_queue(db, n=2)
+    monkeypatch.setattr(miniapp, "check_address", lambda **kw: dict(ADDRESS_BAD))
+    _add(db, 2, "Обговорити таємниця з юристом")
     # The data filter is bypassed: the second line (the render guard) must stop it.
     monkeypatch.setattr(pipes.pipes_privacy, "filter_data", lambda data, db_path: (data, 0))
     sent = []
@@ -192,21 +220,19 @@ def test_leaked_stop_word_blocks_the_send(db, monkeypatch):
 
 # ------------------------------------------------------------- render
 
-def test_render_numbered_cards_masked_with_task_link(db):
+def test_render_chat_card_masked_and_summary_counts(db):
     _add(db, 7, "Подзвонити +380 67 123 45 67 щодо $5000", due="2026-11-02", importance=3,
          for_whom="promised_to_owner")
     data = {"task_proposals": pipes.TOOLS["task_proposals"](db, NOW)}
-    buttons, props = [], []
-    text, leaked = pipes_cards.render(pipes_cards.title_for(["task_proposals"]), data,
-                                      db_path=db, today=TODAY, buttons=buttons, proposals=props)
-    assert not leaked and buttons == [7] and props == [7]
+    title = pipes_cards.title_for(["task_proposals"])
+    text, leaked = pipes_cards.render(title, data, db_path=db, today=TODAY,
+                                      deck={"address": dict(ADDRESS_BAD)})
+    assert not leaked and "380" not in text and "5000" not in text and "•••" in text
     assert set(re.findall(r"</?([a-z]+)", text)) <= {"b", "i", "a"}
-    assert "<b>1.</b>" in text
-    assert 'href="https://recall.test/transcript/1?task=7"' in text
-    assert "380" not in text and "5000" not in text and "•••" in text
-    assert pipes_cards._t("proposals.forWhom.promised_to_owner") in text
-    assert pipes_cards._t("proposals.importance.3") in text and "02.11" in text
-    assert text.count(pipes_cards._t("proposals.title")) == 1
+    assert "1/1" in text and "02.11" in text
+    plain, _ = pipes_cards.render(title, data, db_path=db, today=TODAY)
+    assert "Подзвонити" not in plain and pipes_cards._d("counts", total=1,
+                                                         parts=pipes_cards._d("part.proposal", n=1)) in plain
 
 
 # ------------------------------------------------------------- buttons
@@ -259,7 +285,7 @@ def test_press_from_foreign_chat_is_refused(db):
 
 # ------------------------------------------------------------- weekly digest
 
-def test_digest_stuck_block_with_k5_rows_and_stats_line(db):
+def test_digest_stuck_is_a_count_line_and_stats_line_stays(db):
     _add(db, 30, "Застрягла задача", status="open",
          decided=(NOW - timedelta(days=20)).isoformat(timespec="seconds"))
     data = {"weekly_digest": pipes.TOOLS["weekly_digest"](db, NOW)}
@@ -267,12 +293,8 @@ def test_digest_stuck_block_with_k5_rows_and_stats_line(db):
     buttons = []
     text, leaked = pipes_cards.render("T", data, db_path=db, today=TODAY, buttons=buttons)
     assert not leaked
-    assert pipes_cards._t("stuck") in text
-    assert pipes_cards._t("stuckOld", days=commitments.STUCK_DAYS) in text
-    assert 30 in buttons
-    kb = ba.keyboard(buttons)
-    n = buttons.index(30) + 1
-    assert kb["inline_keyboard"][n - 1][0]["callback_data"] == f"a:{n}:30:done"
+    assert f"<b>{pipes_cards._t('stuck')}</b> · 1" in text
+    assert "Застрягла задача" not in text and buttons == []
     stats = pipes_cards._t("proposals.stats", shown=0, pressed=0, days=0, window=7, active=1)
     assert html_unescape(stats) in html_unescape(text)
 

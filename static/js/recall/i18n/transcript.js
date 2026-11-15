@@ -182,6 +182,8 @@ Recall.i18n.add('transcript', {
         "transcript.video.title": "Запис екрану",
         "transcript.video.visionTitle": "Опис кадрів через Claude vision (платно, точніше). Без галочки — локальна модель ($0).",
         "transcript.wordcloud": "Хмара слів",
+        "transcript.watch.from": "Із теки спостереження:",
+        "transcript.watch.missing": "Оригінал відсутній з {date}. Запис і пошук лишаються; позначка зніметься, якщо файл повернеться.",
     },
     en: {
         "transcript.accession": "RECORD",
@@ -365,5 +367,7 @@ Recall.i18n.add('transcript', {
         "transcript.video.title": "Screen recording",
         "transcript.video.visionTitle": "Describe frames with Claude vision (paid, more accurate). Unchecked: local model ($0).",
         "transcript.wordcloud": "Word cloud",
+        "transcript.watch.from": "From a watched folder:",
+        "transcript.watch.missing": "Original missing since {date}. The record and search stay; the mark clears if the file comes back.",
     },
 });

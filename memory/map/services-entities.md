@@ -1,6 +1,6 @@
 # services — entity graph: dedup, TG links
 
-last-verified: 2026-10-26 (provenance `calendar`, 4.34.0)
+last-verified: 2026-11-02 (evals/gate import order, 4.40.2)
 
 Part of `app/services/*`; hub — [services.md](services.md). Wave 4 (T6.7 + stories 01-04).
 
@@ -36,3 +36,6 @@ Part of `app/services/*`; hub — [services.md](services.md). Wave 4 (T6.7 + sto
 - **evals/graph_links.py** — read-only measurement of the morphology branch on a DB SNAPSHOT (`mode=ro`; refuses the live one without `--yes-live`,
   guard `is_live_db()`): exact-only vs exact+morph, diff per entity + the number of DISTINCT messages/chats. CLI
   `python -m evals.graph_links --db <path> [--json-out] [--top-n]`.
+- **evals/gate.py** — import-order constraint: `import config` (loads .env, `evals/gate.py:47`) must precede every `app.*` import, because
+  `app.services.embeddings` freezes EMBED_VERSION at import; otherwise the vector branch searches a stale epoch and returns nothing.
+  Guard: `tests/test_eval_gate.py::test_gate_imports_config_before_embeddings`.

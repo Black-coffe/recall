@@ -3,6 +3,11 @@
     'use strict';
     const U = window.Recall.util;
     const UI = {};
+
+    // Read a CSS custom property from the active theme (e.g. a default colour for <input type=color>).
+    UI.cssVar = function (name) {
+        return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    };
     const T = (k, v) => window.Recall.t(k, v);
 
     // — Toast — visible for TOAST_VISIBLE_MS, then fades out over TOAST_FADE_MS.
@@ -332,7 +337,7 @@
                     <select class="rc-select" id="rcNewCatParent">${parentOpts}</select>
                     <div class="rc-modal__row">
                         <label class="rc-field__label" for="rcNewCatColor" style="margin:0">${T('core.ui.newCat.color')}</label>
-                        <input type="color" id="rcNewCatColor" value="#6c757d">
+                        <input type="color" id="rcNewCatColor" value="${UI.cssVar('--rc-tag-default')}">
                     </div>
                     <div class="rc-modal__err" id="rcNewCatErr"></div>
                     <div class="rc-modal__actions">

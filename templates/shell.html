@@ -2,6 +2,7 @@
 <html lang="uk" data-ui-lang="{{ ui_lang|default('auto') }}">
 <head>
     <meta charset="UTF-8">
+    <script src="{{ url_for('static', filename='js/recall/theme.js') }}"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="recall-ui-token" content="{{ ui_token|default('') }}">
     <title data-i18n="core.shell.title">Recall — архів памʼяті</title>
@@ -111,6 +112,7 @@
                         <span class="rc-conn__dot"></span>
                         <span class="rc-conn__label" data-i18n="core.conn.online">Онлайн</span>
                     </div>
+                    <button class="rc-iconbtn rc-themebtn" id="rcThemeToggle" type="button" aria-pressed="false" title="Тема оформлення" data-i18n-title="core.theme.toggle"><i class="fa-solid fa-circle-half-stroke"></i></button>
                     <button class="rc-iconbtn" id="rcOnbTrigger" type="button" title="Показати онбординг знову" data-i18n-title="core.shell.onbShow"><i class="fa-solid fa-graduation-cap"></i></button>
                     <a class="rc-iconbtn" href="/ask" data-route="ask" title="Запитай архів" data-i18n-title="core.nav.ask"><i class="fa-solid fa-comments"></i></a>
                     <a class="rc-iconbtn" href="/settings" data-route="settings" title="Налаштування" data-i18n-title="core.nav.settings"><i class="fa-solid fa-sliders"></i></a>

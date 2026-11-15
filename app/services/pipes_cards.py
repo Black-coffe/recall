@@ -134,54 +134,6 @@ def _int(v: Any) -> Optional[int]:
         return None
 
 
-def _task_card(it: dict, mark: str, when: str, d: _Dirs, g: _Guard, base: str,
-               sort: tuple) -> _Card:
-    tid0, cat = d.task.get(_int(it.get("id")), (None, None))
-    tid = _int(it.get("transcription_id")) or tid0
-    root = d.root(cat)
-    text = g(it.get("task"), TASK_LEN) or _t("noText")
-    head = (_href(f"{base}/transcript/{tid}?task={_int(it['id'])}", text)
-            if tid and _int(it.get("id")) else f"<b>{text}</b>")
-    meta = [f"{mark} {when}"]
-    if it.get("owner"):
-        meta.append(f"👤 {g(it['owner'], META_LEN)}")
-    if cat is not None and cat != root:
-        meta.append(f"📁 {g(d.name(cat), META_LEN)}")
-    src = it.get("chat") or it.get("meeting")
-    if src:
-        meta.append(f"{'💬' if it.get('chat') else '🎙'} {g(src, META_LEN)}")
-    return _Card(root, cat, sort, f"• {head}\n   " + " · ".join(meta),
-                 _int(it.get("id")))
-
-
-def _digest_tasks(res: dict, d: _Dirs, g: _Guard, base: str) -> list[_Card]:
-    cards, seen = [], set()
-    for kind, (mark, rank) in _TASK_KINDS.items():
-        for i, it in enumerate(res.get(kind) or []):
-            iid = _int(it.get("id")) if isinstance(it, dict) else None
-            if not isinstance(it, dict) or (iid is not None and iid in seen):
-                continue
-            if iid is not None:
-                seen.add(iid)
-            due = it.get("due_date")
-            if kind == "overdue":
-                when = _t("overdue", date=_dm(due))
-            elif kind == "this_week":
-                when = _t("thisWeek", date=_dm(due))
-            else:
-                when = _t("noDate")
-            # Overdue — oldest deadline first; undated — in order of arrival.
-            cards.append(_task_card(it, mark, when, d, g, base,
-                                    (rank, str(due or ""), i)))
-    return cards
-
-
-def _dropped(items: list, d: _Dirs, g: _Guard, base: str) -> list[_Card]:
-    return [_task_card(it, "🕳", _t("silentSince", date=_dm(it.get("meeting_date"))), d, g, base,
-                       (str(it.get("meeting_date") or ""), i))
-            for i, it in enumerate(items) if isinstance(it, dict)]
-
-
 def _questions(items: list, d: _Dirs, g: _Guard, base: str) -> list[_Card]:
     out = []
     for i, it in enumerate(items):
@@ -240,68 +192,8 @@ def _blocks(title: str, cards: list[_Card], d: _Dirs, g: _Guard, base: str, *,
     return out
 
 
-def _stuck(items: list, today: date, d: _Dirs, g: _Guard, base: str) -> list[_Card]:
-    """Approved tasks that need a push (ADR-056 Ask 8): overdue ones show the deadline,
-    the rest "approved over N days ago"; the K5 done / not relevant / postpone row each."""
-    from app.services.commitments import STUCK_DAYS
-    out = []
-    for i, it in enumerate(items):
-        if not isinstance(it, dict):
-            continue
-        due = it.get("due_date")
-        if due and str(due) < today.isoformat():
-            when = _t("overdue", date=_dm(due))
-        else:
-            when = _t("stuckOld", days=STUCK_DAYS)
-        out.append(_task_card(it, "⏳", when, d, g, base, (str(due or "9999"), i)))
-    return out
-
-
 #: ``for_whom`` values the cards name (``third_party`` is never stored, ADR-056 Decision 2).
 _FOR_WHOM = ("owner", "promised_to_owner", "unknown")
-
-
-def _proposals(res: dict, g: _Guard, base: str, *, titled: bool,
-               buttons: Optional[list], proposals: Optional[list]) -> list[str]:
-    """The daily batch: numbered cards in queue order (what · for whom · due · importance ·
-    source link). With ``buttons`` the ids join the numbering and ``proposals`` (Yes / No rows)."""
-    from app.services.brief_actions import MAX_ITEMS
-    items = [x for x in res.get("items") or [] if isinstance(x, dict)]
-    if not items:
-        return []
-    count = _t("proposals.queue", n=len(items), queued=int(res.get("queued") or len(items)))
-    lines = [f"<b>{_t('proposals.title')}</b> · {count}" if titled else count]
-    if res.get("expired"):
-        lines.append(f"<i>{_t('proposals.expired', n=int(res['expired']))}</i>")
-    paras = ["\n".join(lines)]
-    for it in items:
-        iid, tid = _int(it.get("id")), _int(it.get("transcription_id"))
-        text = g(it.get("task"), TASK_LEN) or _t("noText")
-        head = (_href(f"{base}/transcript/{tid}?task={iid}", text) if tid and iid
-                else f"<b>{text}</b>")
-        meta = []
-        if it.get("for_whom") in _FOR_WHOM:
-            meta.append(f"👤 {g(_t('proposals.forWhom.' + it['for_whom']), META_LEN)}")
-        if it.get("owner"):
-            meta.append(f"🙋 {g(it['owner'], META_LEN)}")
-        due = it.get("due_date")
-        meta.append("📅 " + (g(_dm(due)) if due else g(_t("noDate"))))
-        imp = _int(it.get("importance"))
-        if imp in (1, 2, 3):
-            meta.append(g(_t(f"proposals.importance.{imp}"), META_LEN))
-        src = it.get("chat") or it.get("meeting")
-        if src:
-            meta.append(f"{'💬' if it.get('chat') else '🎙'} {g(src, META_LEN)}")
-        if it.get("category"):
-            meta.append(f"📁 {g(it['category'], META_LEN)}")
-        mark = "•"
-        if buttons is not None and iid is not None and len(buttons) < MAX_ITEMS:
-            buttons.append(iid)
-            if proposals is not None:
-                proposals.append(iid)
-            mark = f"<b>{len(buttons)}.</b>"
-        paras.append(f"{mark} {head}\n   " + " · ".join(meta))
-    return paras
 
 
 def _proposal_stats(st: dict) -> str:
@@ -389,6 +281,145 @@ def _mcp(res: dict, g: _Guard, *, first: int, undo_items: Optional[list],
     return out
 
 
+# --------------------------------------------------------------- task deck
+
+DECK_TASK_LEN = 300
+DECK_QUOTE_LEN = 200
+
+
+def _d(key: str, **vars) -> str:
+    return tr("telegram.deck." + key, lang=server_lang(), **vars)
+
+
+def deck_counts(res: dict, g: _Guard) -> str:
+    """"10 cards: 6 new, 4 overdue" and "N more in the queue" for the deck summary."""
+    kinds = res.get("kinds") or {}
+    parts = [_d("part." + k, n=int(kinds[k])) for k in ("proposal", "overdue", "stuck")
+             if kinds.get(k)]
+    total = int(res.get("total") or 0)
+    head = _d("counts", total=total, parts=", ".join(parts)) if total else _d("empty")
+    queued = int(res.get("queued") or 0)
+    return g(head + (f" · {_d('queued', queued=queued)}" if queued else ""))
+
+
+def _deck_card_html(card: dict, idx: int, total: int, g: _Guard) -> str:
+    lines = [f"<b>{g(_d('kind.' + card['kind']), META_LEN)}</b> · {idx}/{total}",
+             f"<b>{g(card.get('task'), DECK_TASK_LEN) or _t('noText')}</b>"]
+    cat = card.get("category")
+    if cat and cat.get("path"):
+        lines.append(f"📁 {g(cat['path'], META_LEN)}")
+    src = card.get("source") or {}
+    where = " · ".join(x for x in (g(src.get("name"), META_LEN), _dm(src.get("date"))) if x)
+    if where:
+        lines.append(f"{'💬' if src.get('type') == 'telegram' else '🎙'} {where}")
+    due = card.get("due")
+    if due:
+        lines.append("📅 " + (_dm(due["date"]) if due.get("date") else g(due.get("raw"), META_LEN)))
+    for q in card.get("preview") or []:
+        lines.append(f"<i>«{g(q, DECK_QUOTE_LEN)}»</i>")
+    return "\n".join(lines)
+
+
+def _deck_end_html(deck: dict, g: _Guard) -> str:
+    summ = deck.get("summary") or {}
+    parts = [_d("endPart." + k, n=n) for k, n in summ.items() if n]
+    queued = int(deck.get("queued") or 0)
+    text = _d("end", total=int(deck.get("total") or 0), parts=", ".join(parts))
+    if queued:
+        text += "\n" + _d("queued", queued=queued)
+    return g(text)
+
+
+def deck_message(deck: dict, *, undo_id: Optional[int] = None,
+                 setup_reason: Optional[str] = None) -> tuple[str, Optional[dict], Optional[int], list[str]]:
+    """The chat form of the deck: -> (HTML, reply markup, id of the card on screen or None,
+    stop words found). The first pending card, or the summary when none is left."""
+    from app.services import brief_actions as ba, privacy
+    g = _Guard(privacy.stop_words())
+    day = str(deck["day"]).replace("-", "")
+    pos, total = int(deck["position"]), int(deck["total"])
+    if pos < total:
+        card = deck["cards"][pos]
+        text = _deck_card_html(card, pos + 1, total, g)
+        markup = ba.deck_keyboard(day, card, undo_id=undo_id)
+        seen: Optional[int] = card["item_id"]
+    else:
+        text = _deck_end_html(deck, g) if total else g(_d("empty"))
+        markup = ba.end_deck_keyboard(day, int(deck.get("more") or 0), undo_id=undo_id)
+        seen = None
+    if setup_reason:
+        text += "\n\n" + g(_d("setup." + setup_reason))
+    return text, markup, seen, sorted(g.leaked)
+
+
+def _task_counts(res: dict) -> list[tuple[str, int]]:
+    """Digest / dropped sections as counts: tasks (overdue, this week, undated), stuck, dropped."""
+    ids, n_tasks = set(), 0
+    for kind in _TASK_KINDS:
+        for it in res.get(kind) or []:
+            iid = _int(it.get("id")) if isinstance(it, dict) else None
+            if isinstance(it, dict) and (iid is None or iid not in ids):
+                ids.add(iid)
+                n_tasks += 1
+    out = [(_t("tasks"), n_tasks), (_t("stuck"), len(res.get(_STUCK) or [])),
+           (_t("dropped"), len(res.get("dropped") or []))]
+    return [(label, n) for label, n in out if n]
+
+
+def _address(deck: dict) -> dict:
+    """The Mini App address check, once per message (a tool may have done it already)."""
+    if not isinstance(deck.get("address"), dict):
+        from app.services import miniapp
+        try:
+            deck["address"] = miniapp.check_address()
+        except Exception as e:  # noqa: BLE001 - an unusable check means the chat fallback
+            logger.warning("Mini App address check failed (%s)", type(e).__name__)
+            deck["address"] = {"ok": False, "reason": "unreachable", "step": 3, "url": None}
+    return deck["address"]
+
+
+def _open_markup(deck: dict, today: date) -> dict:
+    from app.services import brief_actions as ba, miniapp
+    addr = _address(deck)
+    url = miniapp.miniapp_url() or addr.get("url")
+    if addr.get("ok") and url:
+        return ba.open_keyboard(url)
+    return ba.show_keyboard(today.strftime("%Y%m%d"))
+
+
+def _count_paras(counts: list[tuple[str, int]], g: _Guard, base: str, today: date,
+                 deck: Optional[dict]) -> list[str]:
+    """Task sections of a digest: a count line each, a ``/tasks`` link, the Open button."""
+    lines = [f"<b>{g(label)}</b> · {n}" for label, n in counts]
+    lines.append(_href(f"{base}/tasks", html.escape(_d("tasksLink"), quote=False)))
+    if deck is not None and "keyboard" not in deck:
+        deck["keyboard"] = _open_markup(deck, today)
+    return ["\n".join(lines)]
+
+
+def _deck_paras(res: dict, g: _Guard, base: str, db_path: str, today: date,
+                deck: Optional[dict]) -> list[str]:
+    """The daily deck message: counts + Open button, or the first card + the setup line;
+    then how many proposals the expiry pass hid, when any."""
+    if res.get("reason"):
+        return []
+    expired = int(res.get("expired") or 0)
+    tail = ([f"<i>{html.escape(_t('proposals.expired', n=expired), quote=False)}</i>"]
+            if expired > 0 else [])
+    if deck is None:
+        return [deck_counts(res, g), *tail]
+    addr = _address(deck)
+    if addr.get("ok"):
+        deck["keyboard"] = _open_markup(deck, today)
+        return [deck_counts(res, g), *tail]
+    from app.services import task_deck
+    dk = task_deck.build_deck(db_path, today=today)
+    text, markup, seen, leaked = deck_message(dk, setup_reason=addr.get("reason"))
+    g.leaked.update(leaked)
+    deck["keyboard"], deck["seen"] = markup, seen
+    return [text, *tail]
+
+
 # ------------------------------------------------------------------ render
 
 _MD = re.compile(r"(\*\*|__|`+|~~)")
@@ -427,7 +458,8 @@ def render(title: str, data: dict, *, db_path: str, today: date, base_url: Optio
            words: Optional[Iterable[str]] = None,
            buttons: Optional[list] = None,
            undo_items: Optional[list] = None,
-           proposals: Optional[list] = None) -> tuple[str, list[str]]:
+           proposals: Optional[list] = None,
+           deck: Optional[dict] = None) -> tuple[str, list[str]]:
     """→ (message HTML, stop words that occurred in fields). A non-empty list = do not send.
 
     ``words`` is the stop list (default ``privacy.stop_words()``; ``PrivacyError``
@@ -437,7 +469,11 @@ def render(title: str, data: dict, *, db_path: str, today: date, base_url: Optio
     ``undo_items`` (a list): the MCP summary's undoable items, numbered after the tasks,
     are appended as ``{n, kind, ref}`` (→ ``brief_actions.keyboard(..., undo_items)``).
     ``proposals`` (a list): the ids of the task-proposal cards numbered in ``buttons``
-    (→ ``keyboard(..., proposal_ids=)`` Yes / No rows, and the ids marked shown after delivery)."""
+    (→ ``keyboard(..., proposal_ids=)`` Yes / No rows, and the ids marked shown after delivery).
+    ``deck`` (a dict, in/out): given, the task deck goes out as a chat card (address not usable)
+    or with the Open button; the tool's ``address`` is read from it (or checked once) and the
+    reply markup is written to ``deck["keyboard"]``, the card on screen to ``deck["seen"]``.
+    Task lists of the digest never go out: one count line per section, a ``/tasks`` link."""
     from app.services import privacy
     g = _Guard(privacy.stop_words() if words is None else words)
     base = (base_url or link_base()).rstrip("/")
@@ -465,18 +501,12 @@ def render(title: str, data: dict, *, db_path: str, today: date, base_url: Optio
         if "groups" in res and "items" in res:
             mcp.append(res)
             continue
-        if "queued" in res and "items" in res:
-            body += _proposals(res, g, base, titled=title != _t("proposals.title"),
-                               buttons=buttons, proposals=proposals)
+        if "kinds" in res and "queued" in res:
+            body += _deck_paras(res, g, base, db_path, today, deck)
             continue
-        if any(k in res for k in _TASK_KINDS):
-            body += _blocks(_t("tasks"), _digest_tasks(res, d, g, base), d, g, base,
-                            more_link=True, buttons=buttons)
-        body += _blocks(_t("stuck"), _stuck(res.get(_STUCK) or [], today, d, g, base),
-                        d, g, base, more_link=True, buttons=buttons)
-        body += _blocks(_t("dropped"),
-                        _dropped(res.get("dropped") or [], d, g, base), d, g, base,
-                        more_link=True, buttons=buttons)
+        counts = _task_counts(res)
+        if counts:
+            body += _count_paras(counts, g, base, today, deck)
         body += _blocks(_t("questions"),
                         _questions(res.get("questions") or [], d, g, base), d, g, base,
                         more_link=False)

@@ -105,12 +105,12 @@ def test_count_does_not_load_or_parse_blobs(db, monkeypatch):
     assert res["chunk_count"] == 3
 
 
-def test_default_threshold_is_50000_when_env_unset():
-    """The default (without RECALL_VECTOR_WARN_THRESHOLD in env) is 50000. We check
-    the code's default itself, not the module's current value (which the tests above monkeypatch)."""
-    import os
-    assert "RECALL_VECTOR_WARN_THRESHOLD" not in os.environ, (
-        "the test expects a clean environment without an env override; if RECALL_VECTOR_WARN_THRESHOLD "
-        "is set — it is a deliberate override and the code's default cannot be checked directly here"
-    )
-    assert int(os.environ.get("RECALL_VECTOR_WARN_THRESHOLD", "50000")) == 50000
+def test_default_threshold_is_250000():
+    """The code's default (no env override) is 250000, in both the module and the settings
+    registry: the matrix is resident since vector-matrix-cache, so the count is only a
+    nudge to measure latency (ROADMAP N18)."""
+    import inspect
+    from app.core import settings
+    assert '"RECALL_VECTOR_WARN_THRESHOLD", "250000"' in inspect.getsource(embeddings)
+    reg = {s.name: s for s in settings.REGISTRY}
+    assert reg["RECALL_VECTOR_WARN_THRESHOLD"].default == "250000"

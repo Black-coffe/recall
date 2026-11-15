@@ -8,13 +8,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime
 from typing import Callable, Optional
 
 from app import state
+from app.core import settings
+from app.core.i18n import tr
 from app.db.connection import get_db_connection
-from app.services import document_parser, text_polishing
+from app.services import doc_pictures, doc_vision, document_parser, text_polishing
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +34,53 @@ def table_preview(md: str, max_lines: int = 30) -> str:
     return out
 
 
+# A cell that names a secret. Long stems match inside any word form (Passwords, user_password,
+# access_token, client_secret, the ru/uk plurals); short words (pass, pwd, pin, key and the uk/ru ones)
+# match as a whole word anywhere in the cell, plural and joined forms included (Card PIN, SSH key,
+# PIN-code, PrivateKey, AccessKey, API keys, PINs), so "Compass", "Spinning", "Keyboard",
+# "Pinterest" or "Turnkey" are not taken. "Key metrics" is over-masked.
+_SECRET_STEM = re.compile(r"(?i)passw|passwd|парол|token|токен|secret|секрет|credential")
+_SECRET_SHORT = re.compile(
+    r"(?i)(?<![^\W_])(pass(es)?|pwds?|pins?|pin[-_ ]?codes?|pincodes?|keys?|"
+    r"(api|access|private|auth|secret|ssh)[-_ ]?keys?|ключ[иіа]?|"
+    r"пін[-_ ]?код[иі]?|пин[-_ ]?код[ыи]?|пін|пин)(?![^\W_])")
+_CELL_SPLIT = re.compile(r"(?<!\\)\|")
+
+
+def _names_secret(cell: str) -> bool:
+    c = cell.strip()
+    return bool(c) and bool(_SECRET_STEM.search(c) or _SECRET_SHORT.search(c))
+
+
+def _mask_preview(md: str) -> str:
+    """Mask secrets in a markdown sheet preview before it leaves the machine (tabular-secret-mask).
+
+    A cell that names a secret, in any row (a header under a title row included), masks the cell
+    to its right in that row (a label-value pair) and its column in every later row; then the
+    whole preview passes the shared text mask (mail_parse.mask). Over-masking a label is accepted:
+    only the copy sent to Claude is masked."""
+    from app.services import mail_parse, screen_secrets
+
+    lines = (md or "").split("\n")
+    secret_cols: set[int] = set()
+    for i, ln in enumerate(lines):
+        if not ln.lstrip().startswith("|"):
+            continue
+        cells = _CELL_SPLIT.split(ln.strip().strip("|"))
+        if all(set(c.strip()) <= set("-: ") for c in cells):
+            continue
+        named = {j for j, c in enumerate(cells) if _names_secret(c)}
+        # no exemptions: a cell under a secret column is masked whatever it says (Password1, or a
+        # second label of a label-value sheet), and every secret-naming cell masks its right neighbour
+        mask_here = set(secret_cols) | {j + 1 for j in named}
+        if mask_here:
+            cells = [f" {screen_secrets.MASK} " if j in mask_here and c.strip() else c
+                     for j, c in enumerate(cells)]
+            lines[i] = "|" + "|".join(cells) + "|"
+        secret_cols |= named
+    return mail_parse.mask("\n".join(lines))
+
+
 def describe_tabular(parsed: dict) -> int:
     """Phase 16C: for xlsx/csv mix an NL description of each sheet (Claude) into the text
     of the block - so the table becomes semantically findable. Mutates parsed (blocks + text).
@@ -41,11 +91,13 @@ def describe_tabular(parsed: dict) -> int:
         return 0
     if not text_polishing.is_available():
         return 0
+    from app.services import mail_parse
     try:
         sheets = [{
-            "name": b.get("section") or f"Аркуш {b.get('page')}",
+            "name": mail_parse.mask(b.get("section") or f"Аркуш {b.get('page')}"),
             "rows": b.get("rows"), "cols": b.get("cols"),
-            "preview": table_preview(b.get("text", "")),
+            # masked: the preview goes to Claude (tabular-secret-mask)
+            "preview": _mask_preview(table_preview(b.get("text", ""))),
         } for b in blocks]
         descs = text_polishing.describe_sheets(sheets).get("descriptions") or []
     except Exception as e:
@@ -65,6 +117,83 @@ def describe_tabular(parsed: dict) -> int:
     if described:
         parsed["text"] = "\n\n".join(b["text"] for b in blocks)
     return described
+
+
+# ============================================================
+# Picture descriptions (doc-visuals C6)
+# ============================================================
+
+_VISUAL_EXTS = (".pdf", ".pptx")
+
+
+def _picture_label(pic, ext: str, text_filter: Optional[Callable[[str], str]] = None) -> str:
+    """The slide title / first page line, through the screen-secrets text mask and the caller's
+    ``text_filter`` (the masks its block passed); a title the filter drops falls back to the number."""
+    title = (getattr(pic, "title", "") or "").strip()
+    if title:
+        title = (doc_vision._apply_filter(doc_vision._mask(title, []), text_filter) or "").strip()
+    if title:
+        return title
+    return f"{'слайд' if ext == '.pptx' else 'сторінка'} {pic.page}"
+
+
+def describe_visuals(parsed: dict, path: str, *, db_path: str, allow_claude: bool,
+                     text_filter: Optional[Callable[[str], str]] = None,
+                     recording_probe: Optional[Callable[[], bool]] = None) -> dict:
+    """Describe the pictures of a PDF/PPTX and append each description to its page's block.
+
+    Mutates ``parsed`` (blocks + text; the content hash is left as it was, so the same file
+    hashes the same whether its pictures were described or left pending). Claude only when
+    ``allow_claude``; ``text_filter`` is handed to ``doc_vision``. Never raises.
+    Returns the merged stats of ``doc_pictures.extract`` and ``doc_vision.describe``."""
+    stats: dict = {}
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext not in _VISUAL_EXTS:
+        return stats
+    try:
+        found = doc_pictures.extract(
+            path, min_px=settings.env_int("DOC_VISION_MIN_PX"),
+            max_per_doc=settings.env_int("DOC_VISION_MAX_PER_DOC"),
+            repeat_pages=settings.env_int("DOC_VISION_REPEAT_PAGES"))
+        pictures = found.get("pictures") or []
+        stats.update(found.get("stats") or {})
+        if not pictures:
+            return stats
+        res = doc_vision.describe(pictures, db_path=db_path, allow_claude=allow_claude,
+                                  text_filter=text_filter, recording_probe=recording_probe)
+        stats.update(res.get("stats") or {})
+        descriptions = res.get("descriptions") or {}
+        # work on copies: a failure half-way leaves ``parsed`` as it was
+        blocks = [dict(b) for b in (parsed.get("blocks") or [])]
+        appended = 0
+        for pic in pictures:
+            desc = (descriptions.get(pic.image_hash) or "").strip()
+            if not desc:
+                continue
+            addition = f"[зображення: {_picture_label(pic, ext, text_filter)}]\n{desc}"
+            target = None
+            for b in blocks:
+                if b.get("page") == pic.page:
+                    target = b
+            if target is None:
+                # a page without text has no block of its own: give it one, in page order
+                target = {"text": "", "page": pic.page, "section": None}
+                pos = next((i for i, b in enumerate(blocks)
+                            if isinstance(b.get("page"), int) and b["page"] > pic.page), len(blocks))
+                blocks.insert(pos, target)
+            target["text"] = f"{target['text']}\n\n{addition}" if target.get("text") else addition
+            appended += 1
+        if appended:
+            parsed["blocks"] = blocks
+            parsed["text"] = "\n\n".join(b["text"] for b in blocks if b.get("text"))
+            parsed["char_count"] = len(parsed["text"])
+        stats["appended"] = appended
+    except Exception:
+        logger.warning("[ingest] picture descriptions skipped for '%s'", os.path.basename(str(path)),
+                       exc_info=True)
+        return stats
+    logger.info("[ingest] pictures of '%s': %s", os.path.basename(str(path)), stats)
+    return stats
 
 
 # ============================================================
@@ -163,14 +292,16 @@ def _apply_filter(parsed: dict, text_filter: Callable[[str], str]) -> None:
 def ingest_file(db_path: str, path: str, *, original_name: str, category_id=None,
                 enrich: bool = True, describe_tables: bool = True,
                 text_filter: Optional[Callable[[str], str]] = None,
-                store: Optional[Callable[[str], str]] = None) -> dict:
+                store: Optional[Callable[[str], str]] = None,
+                visual_claude: Optional[bool] = None) -> dict:
     """Parse a file on disk and persist it as a document. Never raises for unreadable
     files or empty parses.
 
     ``text_filter`` (masking) runs before hashing, so the stored text and the dedup hash
     both come from the filtered text. ``store(path) -> stored_path`` is called only once
     the file is known to be new (e.g. to copy it into the documents folder); otherwise
-    the document points at ``path``.
+    the document points at ``path``. Pictures of a PDF/PPTX are described whatever ``enrich``
+    is; Claude for them follows ``visual_claude``, or ``enrich`` when it is None.
     Returns {"status": "created"|"duplicate"|"no_text"|"error", "transcription_id": int|None}.
     """
     try:
@@ -196,6 +327,9 @@ def ingest_file(db_path: str, path: str, *, original_name: str, category_id=None
         stored = store(path) if store is not None else path
         if describe_tables:
             describe_tabular(parsed)
+        describe_visuals(parsed, path, db_path=db_path,
+                         allow_claude=visual_claude if visual_claude is not None else enrich,
+                         text_filter=text_filter)
         tid = persist_document(
             db_path, source_name=original_name, filepath=stored, parsed=parsed,
             category_id=category_id, parse_time=0.0,
@@ -211,3 +345,107 @@ def ingest_file(db_path: str, path: str, *, original_name: str, category_id=None
     if enrich:
         submit_enrichment(tid, db_path)
     return {"status": "created", "transcription_id": tid}
+
+
+def _embed_only(db_path: str, tid: int) -> str:
+    """Re-embed without Claude, the way Drive ingest does (lazy: mail_sync imports this module)."""
+    from app.services import mail_sync
+    return mail_sync._submit_embed(db_path, tid)
+
+
+def update_in_place(db_path: str, tid: int, path: str, *, filename: Optional[str] = None,
+                    enrich: bool = False, force: bool = False, describe_tables: bool = True,
+                    reenrich: bool = False,
+                    include_deleted: bool = False,
+                    text_filter: Optional[Callable[[str], str]] = None,
+                    visual_claude: Optional[bool] = None,
+                    recording_probe: Optional[Callable[[], bool]] = None) -> dict:
+    """Re-parse ``path`` into the existing document record ``tid`` (same id, new text).
+
+    Rewrites text, segments, content hash and structure fields only; title, description,
+    direction, tags, file path and links stay. Chunks are rebuilt by the embed path:
+    ``enrich=True`` submits the Claude enrichment (``describe_tables`` runs only with it),
+    ``enrich=False`` submits an embed-only job and makes no Claude call. ``reenrich=True`` forces
+    the Claude card (summary, tasks) to be rebuilt from the new text, as reparse does. ``text_filter``
+    (masking) runs over the parsed text before the compare and the write, as in ``ingest_file``. The file is only read.
+    PDF/PPTX pictures are described before the compare (Claude per ``visual_claude``, else ``enrich``);
+    such a record is ``unchanged`` only when the text with descriptions equals the stored text.
+    ``recording_probe`` is handed to ``doc_vision`` (None = its default probe).
+    Never raises. Returns ``{"status": "updated"|"unchanged"|"no_text"|"missing"|"error",
+    "transcription_id", "enrichment", "parsed", "message", "parse_error"}``.
+    """
+    out = {"status": "error", "transcription_id": None, "enrichment": None,
+           "parsed": None, "message": None, "parse_error": False}
+    try:
+        with get_db_connection(db_path) as conn:
+            sql = ("SELECT id, transcript_text, content_hash, original_filename, source_name "
+                   "FROM transcriptions WHERE id = ? AND source_type = 'document'")
+            if not include_deleted:
+                sql += " AND deleted_at IS NULL"
+            row = conn.execute(sql, (tid,)).fetchone()
+    except Exception as e:
+        logger.warning("[ingest] update tx=%s: record not read: %s", tid, e)
+        return out
+    if not row:
+        return {**out, "status": "missing"}
+    out["transcription_id"] = tid
+    fname = filename or row["original_filename"] or row["source_name"] or os.path.basename(path)
+
+    t0 = time.time()
+    try:
+        parsed = document_parser.parse_document(path, filename=fname)
+    except document_parser.NoTextFound as e:
+        logger.info("[ingest] update tx=%s: no text in '%s': %s", tid, fname, e)
+        return {**out, "status": "no_text", "message": str(e), "parse_error": True}
+    except document_parser.DocumentParseError as e:
+        # the parser signals "parsed, but no text" with these two messages only
+        empty = {tr("svc_media.doc.err.empty"), tr("svc_media.doc.err.pdf_no_text_layer")}
+        status = "no_text" if str(e) in empty else "error"
+        logger.info("[ingest] update tx=%s: '%s' not parsed (%s): %s", tid, fname, status, e)
+        return {**out, "status": status, "message": str(e), "parse_error": True}
+    except Exception as e:
+        logger.error("[ingest] update tx=%s: parse of '%s' failed: %s", tid, fname, e, exc_info=True)
+        return out
+    parse_time = round(time.time() - t0, 3)
+    out["parsed"] = parsed
+
+    try:
+        if text_filter is not None:
+            _apply_filter(parsed, text_filter)
+            if not (parsed["text"] or "").strip():
+                return {**out, "status": "no_text", "parse_error": True}
+        visual = os.path.splitext(fname)[1].lower() in _VISUAL_EXTS
+        if visual:
+            describe_visuals(parsed, path, db_path=db_path,
+                             allow_claude=visual_claude if visual_claude is not None else enrich,
+                             text_filter=text_filter, recording_probe=recording_probe)
+        same = (parsed["text"] == row["transcript_text"]
+                or (not visual and parsed.get("content_hash")
+                    and parsed.get("content_hash") == row["content_hash"]))
+        if same and not force:
+            return {**out, "status": "unchanged"}
+        if enrich and describe_tables:
+            describe_tabular(parsed)
+        with get_db_connection(db_path) as conn:
+            # embedded_at is cleared: the old chunks describe the old text
+            conn.execute(
+                "UPDATE transcriptions SET transcript_text = ?, segments = NULL, structure_json = ?, "
+                "doc_type = ?, page_count = ?, byte_size = ?, content_hash = ?, "
+                "parsed_at = ?, parser_version = ?, processing_time = ?, embedded_at = NULL "
+                "WHERE id = ?",
+                (
+                    parsed["text"], structure_json(parsed), parsed["doc_type"],
+                    parsed.get("page_count"), parsed.get("byte_size"),
+                    parsed.get("content_hash"), datetime.now().isoformat(timespec='seconds'),
+                    parsed.get("parser_version"), parse_time, tid,
+                ),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.warning("[ingest] update tx=%s failed: %s", tid, e)
+        return out
+
+    out["status"] = "updated"
+    out["enrichment"] = (submit_enrichment(tid, db_path, force=force or reenrich) if enrich
+                         else _embed_only(db_path, tid))
+    return out

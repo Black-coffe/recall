@@ -153,7 +153,7 @@ class TestRunPipe:
         res = run_pipe(_pipe(), db_path=db, deliver=sent.append)
         assert res["status"] == "ok" and res["rendered_by"] == "plain"
         assert "💡" not in sent[0]
-        assert "Надіслати Олені договір" in sent[0]
+        assert "Надіслати Олені договір" not in sent[0] and "/tasks" in sent[0]
         row = pipes.list_runs(db)[0]
         assert row["rendered_by"] == "plain" and "ANTHROPIC_API_KEY" in row["error"]
 
@@ -166,7 +166,8 @@ class TestRunPipe:
         res = run_pipe(_pipe(budget_usd="0.0001"), db_path=db, deliver=sent.append)
         assert client.calls == []
         assert res["rendered_by"] == "plain" and "budget" in res["error"]
-        assert "💡" not in sent[0] and "Надіслати Олені договір" in sent[0]
+        assert "💡" not in sent[0] and "Надіслати Олені договір" not in sent[0]
+        assert "/tasks" in sent[0]
 
     def test_claude_exception_goes_plain(self, db, fake_tools, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
@@ -645,3 +646,45 @@ class TestRunEvent:
         res = run_pipe(_pipe(), db_path=db, deliver=lambda t: None)
         assert res["status"] == "ok"
         assert pipes.list_runs(db)[0]["status"] == "ok"
+
+
+class TestRunText:
+    """The delivered brief is kept in pipe_runs.text (Horizon study, C1)."""
+
+    def test_ok_run_stores_exact_delivered_text(self, db, fake_tools, no_key):
+        fake_tools("weekly_digest", DATA_FULL)
+        sent = []
+        run_pipe(_pipe(), db_path=db, deliver=sent.append)
+        row = pipes.list_runs(db, include_text=True)[0]
+        assert row["status"] == "ok"
+        assert row["text"] == sent[0]
+
+    def test_default_list_runs_has_no_text_key(self, db, fake_tools, no_key):
+        fake_tools("weekly_digest", DATA_FULL)
+        run_pipe(_pipe(), db_path=db, deliver=lambda t: None)
+        assert "text" not in pipes.list_runs(db)[0]
+
+    def test_blocked_run_stores_no_text(self, db, fake_tools, no_key, tmp_path):
+        (tmp_path / "private.txt").write_bytes(b"\xff\xfe\xfa")
+        fake_tools("weekly_digest", DATA_FULL)
+        res = run_pipe(_pipe(), db_path=db, deliver=lambda t: None)
+        assert res["status"] == "blocked"
+        assert pipes.list_runs(db, include_text=True)[0]["text"] is None
+
+    def test_error_and_skipped_runs_store_no_text(self, db, fake_tools, no_key):
+        fake_tools("weekly_digest", RuntimeError("down"))
+        run_pipe(_pipe(), db_path=db, deliver=lambda t: None)
+        fake_tools("open_questions", DATA_EMPTY)
+        run_pipe(_pipe(tools="open_questions", skip_if_empty="true"),
+                 db_path=db, deliver=lambda t: None)
+        rows = pipes.list_runs(db, include_text=True)
+        assert {r["status"] for r in rows} == {"error", "skipped"}
+        assert all(r["text"] is None for r in rows)
+
+    def test_failed_delivery_stores_no_text(self, db, fake_tools, no_key):
+        def boom(text, **kw):
+            raise ConnectionError("telegram down")
+        fake_tools("weekly_digest", DATA_FULL)
+        run_pipe(_pipe(), db_path=db, deliver=boom)
+        row = pipes.list_runs(db, include_text=True)[0]
+        assert row["status"] == "error" and row["text"] is None

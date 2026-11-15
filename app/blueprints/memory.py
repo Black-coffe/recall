@@ -113,6 +113,30 @@ def _parse_axes(source) -> tuple:
     )
 
 
+#: search-multi-query: at most this many client phrasings per search (as C7 `max_variants`),
+#: each cut to this many characters; more are cut, not refused.
+_MAX_VARIANTS = 3
+_MAX_VARIANT_CHARS = 500
+#: at most this many excluded chunk ids per search (a trust-boundary cap, not a ranking knob).
+_MAX_EXCLUDE = 500
+
+
+def _parse_variants(raw: list) -> "list[str] | None":
+    """Repeated `alt` -> up to `_MAX_VARIANTS` non-blank phrasings, or None when none given."""
+    out = [v.strip()[:_MAX_VARIANT_CHARS] for v in raw if v and v.strip()]
+    return out[:_MAX_VARIANTS] or None
+
+
+def _parse_exclude(raw) -> "list[int] | None":
+    """`exclude=1,2,3` -> chunk ids; ValueError on a non-integer or more than `_MAX_EXCLUDE`."""
+    if not raw or not str(raw).strip():
+        return None
+    ids = [int(x) for x in str(raw).split(',') if x.strip()]
+    if len(ids) > _MAX_EXCLUDE:
+        raise ValueError("too many excluded ids")
+    return ids or None
+
+
 def _check_project(raw) -> "str | None":
     """Text of `project` -> itself; an ambiguous name -> `CategoryError`.
 
@@ -831,10 +855,16 @@ def search():
         category_id, tags, since, until = _parse_axes(request.args)
     except ValueError as e:
         return jsonify({"success": False, "error": str(e)}), 400
+    try:
+        exclude = _parse_exclude(request.args.get('exclude'))
+    except ValueError:
+        return jsonify({"success": False, "error": tr('knowledge.memory.err.bad_exclude')}), 400
     from app.services import retrieval
     res = retrieval.search(current_app.config['DATABASE'], q, top_k=k,
                            category_id=category_id, tags=tags, since=since, until=until,
-                           explain=_parse_explain(request.args.get('explain')))
+                           explain=_parse_explain(request.args.get('explain')),
+                           variants=_parse_variants(request.args.getlist('alt')),
+                           exclude_chunk_ids=exclude)
     return jsonify({"success": True, **res})
 
 
@@ -998,12 +1028,6 @@ def list_entities():
         return jsonify({"success": False, "error": str(e)}), 400
 
     where, params = [], []
-    if etype in enrichment._VALID_ENTITY_TYPES:
-        where.append("e.type = ?")
-        params.append(etype)
-    if min_meetings > 1:
-        where.append("e.meeting_count >= ?")
-        params.append(min_meetings)
     if q:
         where.append(
             "(e.normalized_name LIKE ? OR e.id IN "
@@ -1024,6 +1048,18 @@ def list_entities():
             "JOIN transcriptions t ON t.id = me.transcription_id "
             "WHERE t.deleted_at IS NULL" + axes_sql + ")")
         params.extend(cat_params + tags_params + date_params)
+    # Per-type counts under every filter except the type itself, so the type
+    # chips can show how many people/projects/orgs the current view holds:
+    # `type_counts` past the significance threshold (what the list shows),
+    # `type_counts_all` including the one-off entities.
+    base_where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    base_params = list(params)
+    if min_meetings > 1:
+        where.append("e.meeting_count >= ?")
+        params.append(min_meetings)
+    if etype in enrichment._VALID_ENTITY_TYPES:
+        where.append("e.type = ?")
+        params.append(etype)
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
     order = {
@@ -1043,10 +1079,20 @@ def list_entities():
         total = conn.execute(
             f"SELECT COUNT(*) AS n FROM entities e {where_sql}", params
         ).fetchone()["n"]
+        type_counts, type_counts_all = {}, {}
+        for r in conn.execute(
+            f"SELECT e.type, COUNT(*) AS n_all, "
+            f"SUM(e.meeting_count >= ?) AS n FROM entities e {base_where_sql} "
+            f"GROUP BY e.type", (min_meetings, *base_params),
+        ).fetchall():
+            type_counts_all[r["type"]] = r["n_all"]
+            if r["n"]:
+                type_counts[r["type"]] = r["n"]
 
     return jsonify({
         "success": True, "total": total, "limit": limit, "offset": offset,
-        "min_meetings": min_meetings,
+        "min_meetings": min_meetings, "type_counts": type_counts,
+        "type_counts_all": type_counts_all,
         "entities": [dict(r) for r in rows],
     })
 

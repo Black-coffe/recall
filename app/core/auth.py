@@ -102,6 +102,10 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 
 UI_TOKEN_HEADER = "X-Recall-UI"
 
+# Telegram Mini App: under this prefix, a verified initData header proves the owner (and only there).
+INIT_DATA_HEADER = "X-Telegram-Init-Data"
+MINIAPP_API_PREFIX = "/api/tg/"
+
 # Per-boot token the shell hands to the SPA. It identifies "the UI of this boot", not a user;
 # nothing enforces it yet (spec 3). Regenerated on every process start.
 _UI_TOKEN = secrets.token_urlsafe(32)
@@ -111,9 +115,28 @@ def ui_token() -> str:
     return _UI_TOKEN
 
 
+def _init_data_state() -> bool | None:
+    """None — no initData header on a /api/tg/ request; True/False — it verifies or not.
+    The value and the token are never logged, only the error code."""
+    if not request.path.startswith(MINIAPP_API_PREFIX):
+        return None
+    presented = request.headers.get(INIT_DATA_HEADER)
+    if not presented:
+        return None
+    from app.services import miniapp
+    try:
+        miniapp.verify_from_env(presented)
+        return True
+    except miniapp.InitDataError as e:
+        logger.warning("Auth gate: initData rejected (%s)", e.code)
+        return False
+
+
 def classify_request() -> tuple[str, str | None]:
     """("ui", "ui_token") for the exact per-boot token; anything else (X-Recall-Actor included)
     is ("unknown", None). The actor header is never trusted."""
+    if _init_data_state() is True:
+        return ("telegram", "init_data")
     presented = request.headers.get(UI_TOKEN_HEADER) or ""
     if presented and hmac.compare_digest(presented, _UI_TOKEN):
         return ("ui", "ui_token")
@@ -230,6 +253,11 @@ def register(app: Flask) -> None:
         if request.method != "GET" and is_direct_loopback() and not origin_ok():
             logger.warning("Auth gate: 403 foreign Origin %s %s", request.method, request.path)
             return jsonify({"success": False, "error": "origin rejected", "code": "ORIGIN_REJECTED"}), 403
+        init_ok = _init_data_state()
+        if init_ok is True:
+            return None
+        if init_ok is False:
+            return jsonify({"success": False, "error": "unauthorized", "code": "TG_INIT_DATA_INVALID"}), 401
         if _is_authorized():
             return None
         logger.warning(

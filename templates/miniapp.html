@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="referrer" content="same-origin">
+<meta name="color-scheme" content="light dark">
+<title>{{ title }}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/miniapp.css') }}">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+<main class="ma" id="ma-root" aria-live="polite">
+  <header class="ma-top">
+    <span class="ma-title">{{ title }}</span>
+    <span class="ma-counter" id="ma-counter"></span>
+  </header>
+  <div class="ma-progress"><div class="ma-progress-bar" id="ma-progress"></div></div>
+  <section class="ma-stage" id="ma-stage"></section>
+  <footer class="ma-actions" id="ma-actions"></footer>
+  <div class="ma-sheet" id="ma-sheet" hidden></div>
+  <div class="ma-undo" id="ma-undo" hidden></div>
+</main>
+<script type="application/json" id="miniapp-strings">{{ strings_json|safe }}</script>
+<script src="{{ url_for('static', filename='js/recall/miniapp.js') }}"></script>
+</body>
+</html>

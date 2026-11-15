@@ -99,48 +99,26 @@ def _block(text, root):
     return para
 
 
-def test_blocks_by_root_five_cards_and_more_link(db):
-    text, leaked = _render(db, {"weekly_digest": _digest()})
+def test_digest_tasks_are_count_lines_with_tasks_link(db):
+    text, leaked = _render(db, {"weekly_digest": _digest(n_overdue=2)})
     assert leaked == []
-    for cid, root in ROOTS.items():
-        block = _block(text, root)
-        assert block.count("\n• ") == 5
-        assert f'<a href="{BASE}/tasks?category_id={cid}">ще 3 →</a>' in block
-    assert "підпроєкт</b>" not in text                    # a subcategory is not a separate block
-    assert "📁 Альфа-фонд · підпроєкт" in text        # but it is visible in the card
-    assert "Сирота" in _block(text, pipes_cards.NO_DIR)
-    assert text.index("🏷 <b>Без напрямку") > text.index("🏷 <b>Гамма")
+    assert "Задача" not in text and "Сирота" not in text and "🏷" not in text
+    assert "<b>📌 Задачі</b> · 25" in text
+    assert f'<a href="{BASE}/tasks">Усі задачі →</a>' in text and _balanced(text)
 
 
-def test_card_links_to_record_with_task(db):
-    text, _ = _render(db, {"weekly_digest": _digest()})
-    assert f'<a href="{BASE}/transcript/1?task=1001">Задача 1</a>' in text
-
-
-def test_dropped_without_tid_gets_it_from_action_items(db):
+def test_dropped_is_a_count_line_without_task_text(db):
     data = {"dropped_commitments": {"dropped": [
         {"id": 1009, "task": "Задача 9", "meeting_date": "2026-10-01"}]}}
     text, _ = _render(db, data)
-    assert f'<a href="{BASE}/transcript/9?task=1009">Задача 9</a>' in text
-    assert "🏷 <b>Бета-проєкт</b>" in text
-
-
-def test_overdue_first_oldest_deadline_first(db):
-    d = _digest()
-    d["overdue"] = [{"id": 1002, "task": "Задача 2", "transcription_id": 2, "due_date": "2026-10-10"},
-                    {"id": 1004, "task": "Задача 4", "transcription_id": 4, "due_date": "2026-10-01"}]
-    d["this_week"] = [it for it in d["this_week"] if it["id"] not in (1002, 1004)]
-    block = _block(_render(db, {"weekly_digest": d})[0], "Альфа-фонд")
-    cards = block.split("\n• ")[1:]
-    assert "Задача 4<" in cards[0] and "прострочено з 01.10" in cards[0]
-    assert "Задача 2<" in cards[1]
+    assert "Задача 9" not in text and "· 1" in text and "/tasks" in text
 
 
 def test_no_markdown_escaped_and_balanced(db):
-    d = _digest()
-    d["this_week"][0]["task"] = "**Важливо** <script> & __так__"
-    d["this_week"][0]["owner"] = "О'Коннор <boss>"
-    text, _ = _render(db, {"weekly_digest": d}, headline="Тиждень: 3 протерміновано")
+    data = {"open_questions": {"questions": [
+        {"transcription_id": 3, "question": "**Важливо** <script> & __так__",
+         "asked_by": "О'Коннор <boss>", "silence_h": 5}]}}
+    text, _ = _render(db, data, headline="Тиждень: 3 протерміновано")
     assert "<script>" not in text and "&lt;script&gt; &amp;" in text
     assert "&lt;boss&gt;" in text
     assert _balanced(text)
@@ -153,18 +131,18 @@ def test_clean_headline_strips_markdown():
 
 
 def test_masks_per_field_and_stop_word_reported(db):
-    d = _digest()
-    d["this_week"][0]["task"] = "Оплатити на UA213223130000026007233566001, тел +380 67 123 45 67"
-    d["this_week"][1]["owner"] = "Петренко"
-    text, leaked = _render(db, {"weekly_digest": d}, words=["петренко"])
+    data = {"open_questions": {"questions": [
+        {"transcription_id": 3, "asked_by": "Петренко", "silence_h": 5,
+         "question": "Оплатити на UA213223130000026007233566001, тел +380 67 123 45 67"}]}}
+    text, leaked = _render(db, data, words=["петренко"])
     assert "UA21" not in text and "123 45 67" not in text and "•••" in text
     assert leaked == ["петренко"]
 
 
 def test_mask_runs_before_truncation(db):
-    d = _digest()
-    d["this_week"][0]["task"] = "я" * (pipes_cards.TASK_LEN - 8) + " 4111 1111 1111 1111"
-    text, _ = _render(db, {"weekly_digest": d})
+    q = "я" * (pipes_cards.TASK_LEN - 8) + " 4111 1111 1111 1111"
+    text, _ = _render(db, {"open_questions": {"questions": [
+        {"transcription_id": 3, "question": q, "silence_h": 5}]}})
     assert "4111" not in text
 
 
@@ -203,7 +181,7 @@ def test_without_claude_same_message_without_headline(db, monkeypatch):
     sent = []
     res = run_pipe(_pipe(), db_path=db, deliver=sent.append, now=datetime(2026, 10, 19, 9))
     assert res["rendered_by"] == "plain" and res["status"] == "ok"
-    assert "💡" not in sent[0] and "🏷 <b>Альфа-фонд</b>" in sent[0]
+    assert "💡" not in sent[0] and "/tasks" in sent[0]
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     c = _Client("**Головне:** 24 задачі цього тижня")
     monkeypatch.setattr(pipes, "_get_client", lambda: c)
@@ -216,13 +194,14 @@ def test_without_claude_same_message_without_headline(db, monkeypatch):
 
 
 def test_stop_word_in_direction_name_blocks(db, monkeypatch, tmp_path):
-    """The direction name comes from the DB, not from the item: filter_data does not see it — the card catches it."""
+    """The direction name comes from the DB, not from the item: filter_data does not see it - the card catches it."""
     (tmp_path / "private.txt").write_text("гамма", encoding="utf-8")
-    monkeypatch.setitem(pipes.TOOLS, "weekly_digest", lambda db_, n: _digest())
+    monkeypatch.setitem(pipes.TOOLS, "open_questions", lambda db_, n: {"questions": [
+        {"transcription_id": 17, "question": "Коли буде договір?", "silence_h": 30}]})
     sent = []
-    res = run_pipe(_pipe(), db_path=db, deliver=sent.append)
+    res = run_pipe(_pipe("open_questions"), db_path=db, deliver=sent.append)
     assert res["status"] == "blocked" and len(sent) == 1
-    assert "гамма" not in sent[0].casefold() and "Задача" not in sent[0]
+    assert "гамма" not in sent[0].casefold() and "договір" not in sent[0]
 
 
 def test_notices_are_html_escaped(db, monkeypatch):
@@ -236,10 +215,9 @@ def test_notices_are_html_escaped(db, monkeypatch):
 
 
 def test_long_brief_split_between_blocks_tags_intact(db, monkeypatch):
-    d = _digest()
-    for it in d["this_week"]:
-        it["task"] = f"{it['task']} " + "довгий опис " * 12
-    big = "\n\n".join([_render(db, {"weekly_digest": d})[0]] * 4)
+    qs = [{"transcription_id": 1 + i % 24, "question": f"Питання {i} " + "довгий опис " * 12,
+           "silence_h": i} for i in range(30)]
+    big = "\n\n".join([_render(db, {"open_questions": {"questions": qs}})[0]] * 4)
     parts = tg_bot.split_text(big)
     assert len(parts) > 1 and all(len(p) <= tg_bot.MAX_LEN for p in parts)
     assert all(_balanced(p) for p in parts)
@@ -283,33 +261,17 @@ def test_public_url_empty_falls_back_to_api_url(monkeypatch):
 
 def test_items_without_id_are_not_deduped_away(db):
     d = _digest()
-    d["no_date"] = [{"task": "Без id перша"}, {"task": "Без id друга"}]
+    d["this_week"], d["no_date"] = [], [{"task": "Без id перша"}, {"task": "Без id друга"}]
     text, _ = _render(db, {"weekly_digest": d})
-    assert "Без id перша" in text and "Без id друга" in text
-
-
-def test_no_direction_block_has_more_link(db):
-    d = _digest()
-    d["this_week"], d["no_date"] = [], [{"id": 5000 + i, "task": f"Сирітка {i}"} for i in range(7)]
-    block = _block(_render(db, {"weekly_digest": d})[0], pipes_cards.NO_DIR)
-    assert f'<a href="{BASE}/tasks?category_id=none">ще 2 →</a>' in block
+    assert "<b>📌 Задачі</b> · 2" in text
 
 
 # --- K5 k5-task-buttons: numbers and buttons ------------------------------------------
 
-def test_buttons_number_shown_tasks_in_order_with_footer(db):
-    from app.services import brief_actions
+def test_digest_tasks_are_never_numbered(db):
     ids: list = []
     text, _ = _render(db, {"weekly_digest": _digest(n_overdue=2)}, buttons=ids)
-    nums = [int(n) for n in re.findall(r"<b>(\d+)\.</b> ", text)]
-    assert nums == list(range(1, len(ids) + 1)) and len(ids) == len(set(ids)) > 0
-    # Every displayed number is a task visible in the text (by the link with ?task=).
-    for n, iid in enumerate(ids, 1):
-        assert re.search(rf"<b>{n}\.</b> <a href=\"[^\"]*\?task={iid}\"", text)
-    assert brief_actions.FOOTER in text and _balanced(text)
-    kb = brief_actions.keyboard(ids)
-    assert len(kb["inline_keyboard"]) == len(ids)
-    assert sum(len(r) for r in kb["inline_keyboard"]) <= 100
+    assert ids == [] and not re.search(r"<b>\d+\.</b> ", text) and _balanced(text)
 
 
 def test_without_buttons_list_message_unchanged(db):
@@ -324,7 +286,10 @@ def test_buttons_capped_at_telegram_limit(db):
     assert sum(len(r) for r in brief_actions.keyboard(ids)["inline_keyboard"]) <= 100
 
 
-def test_run_pipe_with_buttons_passes_keyboard(db, monkeypatch):
+def test_run_pipe_with_buttons_passes_the_show_button(db, monkeypatch):
+    from app.services import miniapp
+    monkeypatch.setattr(miniapp, "check_address", lambda **kw: {
+        "ok": False, "url": None, "reason": "not_https", "step": 2})
     monkeypatch.setitem(pipes.TOOLS, "weekly_digest", lambda d, n: _digest())
     sent = []
     res = run_pipe(_pipe(), db_path=db, deliver=lambda t, **kw: sent.append((t, kw)),
@@ -332,40 +297,38 @@ def test_run_pipe_with_buttons_passes_keyboard(db, monkeypatch):
     assert res["status"] == "ok"
     text, kw = sent[0]
     rows = kw["reply_markup"]["inline_keyboard"]
-    assert rows[0][0]["text"] == "1 ✅" and rows[0][0]["callback_data"].startswith("a:1:")
-    assert len(rows) == len(re.findall(r"<b>\d+\.</b> ", text))
+    assert [b["callback_data"] for r in rows for b in r] == ["k:20261019:0:st"]
+    assert not re.search(r"<b>\d+\.</b> ", text)
 
 
 # --- english-i18n-08: service lines of the brief in the language of the setting ---------------
 
 def test_en_render_translates_service_strings_keeps_data(db, monkeypatch):
-    from app.services import brief_actions
     monkeypatch.setenv("RECALL_UI_LANG", "en")
-    ids: list = []
-    text, leaked = _render(db, {"weekly_digest": _digest(n_overdue=2)}, buttons=ids, hidden=3)
+    text, leaked = _render(db, {"weekly_digest": _digest(n_overdue=2),
+                                "open_questions": {"questions": [
+                                    {"transcription_id": 1, "question": "Коли?", "silence_h": 5}]}},
+                           hidden=3)
     assert leaked == [] and _balanced(text)
-    assert "📌 Tasks" in text and "3 more →" in text and "No category" in text
-    assert "overdue since" in text and "3 items hidden, see Recall" in text
-    assert brief_actions.footer("en") in text and "Buttons work" in text
-    assert "ще 3" not in text and "Задачі" not in text and "Без напрямку" not in text
-    assert "Альфа-фонд" in text and "Сирота" in text            # data — as is
+    assert "📌 Tasks" in text and "All tasks →" in text
+    assert "3 items hidden, see Recall" in text
+    assert "Задачі" not in text and "Усі задачі" not in text
+    assert "Альфа-фонд" in text                                  # data - as is
     assert pipes_cards.title_for(["weekly_digest"]) == "🗓 Weekly digest"
-    kb = brief_actions.keyboard(ids)
-    assert kb["inline_keyboard"][0][0]["callback_data"].startswith("a:1:")
 
 
 @pytest.mark.parametrize("setting", ["auto", "uk"])
 def test_auto_and_uk_render_in_ukrainian(db, monkeypatch, setting):
     monkeypatch.setenv("RECALL_UI_LANG", setting)
     text, _ = _render(db, {"weekly_digest": _digest()}, hidden=1)
-    assert "📌 Задачі" in text and "ще 3 →" in text and "1 пункт приховано" in text
+    assert "📌 Задачі" in text and "Усі задачі →" in text and "1 пункт приховано" in text
 
 
 def test_en_masking_and_leaked_words_still_work(db, monkeypatch):
     monkeypatch.setenv("RECALL_UI_LANG", "en")
-    d = _digest()
-    d["this_week"][0]["task"] = "Оплатити на UA213223130000026007233566001, тел +380 67 123 45 67"
-    d["this_week"][1]["owner"] = "Петренко"
-    text, leaked = _render(db, {"weekly_digest": d}, words=["петренко"])
+    data = {"open_questions": {"questions": [
+        {"transcription_id": 3, "asked_by": "Петренко", "silence_h": 5,
+         "question": "Оплатити на UA213223130000026007233566001, тел +380 67 123 45 67"}]}}
+    text, leaked = _render(db, data, words=["петренко"])
     assert "UA21" not in text and "123 45 67" not in text and "•••" in text
     assert leaked == ["петренко"]

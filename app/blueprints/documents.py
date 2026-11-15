@@ -146,6 +146,8 @@ def upload_document():
     category_id = int(_cat_raw) if (_cat_raw and _cat_raw.isdigit()) else None
 
     described_sheets = _describe_tabular(parsed)   # Phase 16C (optional)
+    # doc-visuals: pictures of a PDF/PPTX; an upload is enriched, so Claude is allowed
+    document_ingest.describe_visuals(parsed, filepath, db_path=db_path, allow_claude=True)
     transcription_id = _persist_document(
         db_path, source_name=original_name, filepath=filepath, parsed=parsed,
         category_id=category_id, parse_time=parse_time,
@@ -194,7 +196,8 @@ def reparse_target(db_path: str, tid: int):
     with _conn(db_path) as conn:
         row = tx_repo.get_by_id(
             conn, tid,
-            columns=("id", "source_type", "file_path", "original_filename", "source_name", "title"),
+            columns=("id", "source_type", "file_path", "original_filename", "source_name", "title",
+                     "mail_enrich"),
         )
     if not row or row["source_type"] != "document":
         return None
@@ -202,6 +205,26 @@ def reparse_target(db_path: str, tid: int):
     if not filepath or not os.path.exists(filepath):
         raise ReparseError(400, {"success": False, "error": tr('library.doc.err.no_original')})
     return row
+
+
+def _from_masking_channel(db_path: str, tid: int) -> bool:
+    """The record came in through a channel that masks secrets before the write: a file Drive
+    created, a mail attachment, or a watched folder with the Claude switch on. Its re-read is
+    masked the same way (no-claude-force-reparse-02)."""
+    with _conn(db_path) as conn:
+        return conn.execute(
+            "SELECT 1 FROM drive_files WHERE transcription_id = ? AND status = 'created' "
+            "UNION SELECT 1 FROM mail_attachments WHERE document_tid = ? "
+            "UNION SELECT 1 FROM watched_files f JOIN watched_folders w ON w.id = f.folder_id "
+            "WHERE f.transcription_id = ? AND f.status = 'synced' AND w.enrich = 1 LIMIT 1",
+            (tid, tid, tid)).fetchone() is not None
+
+
+def reparse_text_filter(db_path: str, tid: int):
+    """The text filter a re-read of document ``tid`` passes through: the mail mask for a record
+    from a masking channel, else None. Shared with the one-off picture pass (doc-visuals-05)."""
+    from app.services import mail_parse
+    return mail_parse.mask if _from_masking_channel(db_path, tid) else None
 
 
 def reparse(db_path: str, tid: int) -> dict:
@@ -215,33 +238,21 @@ def reparse(db_path: str, tid: int) -> dict:
                                  "error_code": "NOT_FOUND"})
     filepath = row["file_path"]
     fname = row["original_filename"] or row["source_name"] or os.path.basename(filepath)
-    t0 = time.time()
-    try:
-        parsed = document_parser.parse_document(filepath, filename=fname)
-    except document_parser.DocumentParseError as e:
-        raise ReparseError(422, {"success": False, "error": str(e)}) from None
-    except Exception as e:
-        logger.error("Reparse '%s' error: %s", fname, e, exc_info=True)
-        raise ReparseError(500, {"success": False, "error": tr('library.doc.err.parse_failed')}) from None
-    parse_time = round(time.time() - t0, 3)
-
-    _describe_tabular(parsed)
-    with _conn(db_path) as conn:
-        conn.execute(
-            "UPDATE transcriptions SET transcript_text = ?, structure_json = ?, "
-            "doc_type = ?, page_count = ?, byte_size = ?, content_hash = ?, "
-            "parsed_at = ?, parser_version = ?, processing_time = ? WHERE id = ?",
-            (
-                parsed["text"], _structure_json(parsed), parsed["doc_type"],
-                parsed.get("page_count"), parsed.get("byte_size"),
-                parsed.get("content_hash"), datetime.now().isoformat(timespec='seconds'),
-                parsed.get("parser_version"), parse_time, tid,
-            ),
-        )
-        conn.commit()
-
-    # the text changed → force full enrichment (re-embed + re-card)
-    enrich_status = _submit_enrichment(tid, db_path, force=True)
+    # the text changed → force full enrichment (re-embed + re-card); a record with the "no Claude"
+    # mark is re-embedded only, and text from a masking channel passes the same mask again
+    text_filter = reparse_text_filter(db_path, tid)
+    res = document_ingest.update_in_place(db_path, tid, filepath, filename=fname,
+                                          enrich=row["mail_enrich"] != 0, force=True,
+                                          include_deleted=True, text_filter=text_filter)
+    if res["status"] == "missing":
+        raise ReparseError(404, {"success": False, "error": tr('library.doc.err.not_found'),
+                                 "error_code": "NOT_FOUND"})
+    if res["status"] != "updated":
+        if res["parse_error"]:
+            raise ReparseError(422, {"success": False, "error": res["message"]})
+        raise ReparseError(500, {"success": False, "error": tr('library.doc.err.parse_failed')})
+    parsed = res["parsed"]
+    enrich_status = res["enrichment"]
     logger.info("Reparse tx=%d (%s, %d chars)", tid, parsed["doc_type"], parsed["char_count"])
     return {
         "success": True,

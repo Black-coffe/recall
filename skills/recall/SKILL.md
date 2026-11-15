@@ -72,6 +72,26 @@ the archive's contents.
 fragments → `search_archive(query)` or `grep_archive(pattern)`, then `get_transcript(id)`.
 Always name the sources (id and title).
 
+**Search until sufficient.** Use this when you gather fragments yourself through `search_archive`.
+The steps are adapted from RAGFlow's deep-research sufficiency and multi-query prompts.
+
+1. **First call.** Run `search_archive(query, queries=[...])` with up to 3 phrasings of the same
+   need in uk, ru and en. The index has no stemmer, so other languages and word forms are only
+   reached this way.
+2. **Judge.** Are the results sufficient to answer? They are not when you see any of these signs:
+   - a name, project or period from the question has no matching chunk;
+   - the chunks contradict each other;
+   - the whole answer rests on a single source.
+
+   If no sign shows, answer now and do not search further.
+3. **Name the gap.** Write down `missing_information`: what exactly is still unknown.
+4. **Complementary round.** Write 1-3 new phrasings aimed at that gap. Keep each to 5 keywords or
+   fewer, in the language of the content, and make them complement each other rather than repeat.
+   Call `search_archive(query, queries=[...], exclude_chunk_ids=[every chunk_id seen so far],
+   max_tokens=20000)`.
+5. **Stop.** Run at most 2 complementary rounds. Stop earlier when a round brings nothing new.
+6. **Answer** only from what was found. Cite each source, and say plainly what is still missing.
+
 **What did we drop.** `weekly_digest` for the week's overview, `list_dropped_commitments` and
 `list_stale_topics` for what went quiet, `list_open_questions` for questions nobody answered.
 

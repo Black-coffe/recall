@@ -1,6 +1,6 @@
 # services — enrichment, documents, commitments, scope
 
-last-verified: 2026-10-28 (task-approval 4.35.0: commitments status machine, task_proposals; other line numbers older, trust names)
+last-verified: 2026-11-13 (4.47.1 document_ingest line only); 2026-11-12 (4.47.0 document_parser line only); 2026-10-28 (task-approval 4.35.0: commitments status machine, task_proposals; other line numbers older, trust names)
 
 Part of `app/services/*`; hub — [services.md](services.md).
 
@@ -14,12 +14,17 @@ Part of `app/services/*`; hub — [services.md](services.md).
   NULL AND duplicate_of IS NULL`; dry-run counts characters/tokens(≈4)/cost (`pricing.estimate_cost`), top-10 longest.
   Gmail guard (4.18.0): `enrich_transcription` returns `skipped`/`reason=mail_enrich_off` when `transcriptions.mail_enrich == 0` and
   not `force` (`:498`); `backfill-cards` and the unenriched-id list add `mail_enrich IS NOT 0` (`:594`, `:708`). NULL = not mail.
+  4.44.2: `enrich_transcription(card_force=)` (default `force`) feeds only the card phase; `backfill(force=True)` passes
+  `card_force=False` for `mail_enrich = 0` and Telegram rows, so a forced backfill keeps both guards while the embed phase
+  stays forced. A single-record enrich with `force` still runs Claude on a marked record.
 - **document_ingest.py** (4.18.0, moved out of `blueprints/documents.py`) — the document persistence chain: `find_duplicate`,
   `persist_document`, `submit_enrichment`, `describe_tabular`, `structure_json`, and `ingest_file(...)` shared by folder import and
-  mail (details — [services-mail.md](services-mail.md)).
+  mail (details — [services-mail.md](services-mail.md)). 4.47.1: `describe_tabular` masks before `text_polishing.describe_sheets`:
+  sheet name via `mail_parse.mask`, preview via `_mask_preview` (`:55`; a cell for which `_names_secret` (`:50`) is true masks the cell to
+  its right and its column in later rows, then `mail_parse.mask` over the whole preview). Only the copy sent to Claude is masked.
 - **document_parser.py** — `parse_document()` → (text, blocks); parsers by extension (lazy): md/txt/docx/pdf/pptx/xlsx/csv/
   images. OCR Tesseract (≤50 pages), tables→markdown(+NL description by Claude). PyMuPDF/python-pptx/openpyxl are optional
-  (`ParserUnavailable`); `PARSER_VERSION` → re-parse. `_configure_tesseract()`: binary `OCR_TESSERACT_CMD` or
+  (`ParserUnavailable`); `PARSER_VERSION` → re-parse (4.47.0: `=2`, PPTX tables/charts `_pptx_shape_tables`/`_pptx_chart_markdown` and PDF `find_tables` `_pdf_page_tables` :283 as markdown; pictures — `services-media.md`). `_configure_tesseract()`: binary `OCR_TESSERACT_CMD` or
   `C:\Program Files\Tesseract-OCR`; languages `OCR_TESSDATA_DIR` or `%LOCALAPPDATA%\Recall\tessdata`.
 - **text_polishing.py** — Claude post-processor: `polish_text()`, `polish_diarized_text()` (stream), `extract_meeting_card()`,
   `describe_sheets()`, `extract_chat_tasks`, `_strip_json_fence`; 4.35.0 the card/summary/comment/chat prompts ask per task for

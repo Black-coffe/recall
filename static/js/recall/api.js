@@ -150,6 +150,8 @@
     A.transcript = (id) => getJSON('/api/history/' + id);
     A.audioUrl = (id) => '/api/transcription/' + id + '/audio';
     A.exportUrl = (fmt) => '/api/export/' + fmt;
+    // Home «Сьогодні» digest of one day (date = YYYY-MM-DD, default today); 503 PRIVACY_CHECK_FAILED withholds it all.
+    A.homeDay = (date) => getJSON('/api/home/day' + qs({ date }));
     A.updateRecord = (id, body) => A.patch('/api/history/' + id, body);
     // Title and description variants from the local model (up to ~1 min, no timeout; 409 RECORDING_ACTIVE during recording).
     A.suggestMeta = (id) => A.post('/api/history/' + id + '/suggest-meta');

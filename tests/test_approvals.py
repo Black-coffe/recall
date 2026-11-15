@@ -121,3 +121,10 @@ def test_autouse_stub_denies_without_ctypes(monkeypatch, dialog_stub):
 def test_approve_dialogs_wins(approve_dialogs):
     assert approvals.ask(TEXT).status == "approved"
     assert len(approve_dialogs.calls) == 1
+
+
+def test_who_lines_do_not_assume_a_delete():
+    from app.core.i18n import tr
+    for key in ("approvals.who.ui", "approvals.who.unknown"):
+        assert "If you did not ask for this right now, press «No»." in tr(key, lang="en")
+        assert "Якщо ви зараз про це не просили — натисніть «Ні»." in tr(key, lang="uk")

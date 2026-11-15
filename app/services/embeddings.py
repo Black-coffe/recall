@@ -185,13 +185,13 @@ _unavailable_reason: Optional[str] = None
 
 # --- T6.6: vector search scale monitoring (observation only, NOT ANN) ---
 # retrieval._vector_search loads ALL embedded chunks (BLOBs) into memory on
-# every query (brute-force numpy, no ANN/cache). While chunks are few it is <100ms
+# the first query of a process into a resident matrix (brute-force numpy, no ANN). While chunks are few it is <100ms
 # and little memory, but it grows linearly with the archive (1024-dim float32 = 4KB/
 # chunk). To learn about the problem IN ADVANCE (not from a latency/RAM complaint),
 # we count embedded chunks with a cheap COUNT(*) (WITHOUT loading BLOBs)
 # and log a WARNING when the threshold is exceeded, so that the migration to sqlite-vec (ANN)
 # is planned ahead of time.
-_VECTOR_WARN_THRESHOLD = int(os.environ.get("RECALL_VECTOR_WARN_THRESHOLD", "50000"))
+_VECTOR_WARN_THRESHOLD = int(os.environ.get("RECALL_VECTOR_WARN_THRESHOLD", "250000"))
 _scale_warned = False  # process-level: do not spam the log on every call until the threshold "lets go"
 
 
@@ -214,10 +214,10 @@ def check_vector_scale(db_path: str) -> dict:
     if over and not _scale_warned:
         logger.warning(
             "[embeddings] Embedded chunks in the archive: %d - threshold %d exceeded "
-            "(RECALL_VECTOR_WARN_THRESHOLD). retrieval._vector_search loads "
-            "ALL vectors into memory on every query (brute-force numpy, no ANN) - "
-            "plan the migration to sqlite-vec ahead of time, before this degrades "
-            "latency/RAM.", n, _VECTOR_WARN_THRESHOLD,
+            "(RECALL_VECTOR_WARN_THRESHOLD). retrieval._vector_search keeps "
+            "ALL vectors resident in memory (brute-force numpy, no ANN) - "
+            "measure p95 vector latency and plan sqlite-vec (ROADMAP N18) if it "
+            "exceeds 100 ms.", n, _VECTOR_WARN_THRESHOLD,
         )
         _scale_warned = True
     elif not over:

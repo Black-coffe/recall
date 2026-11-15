@@ -1,9 +1,11 @@
 """Defect card docs/defects/brief-link-localhost.md: briefing links must open from a phone.
 
-Usage: check_brief_links.py <pipes_cards.py> - loads the file as the cards module, sets
+Usage: check_brief_links.py <pipes_cards.py | pipes.py> - loads the file as the cards module (a pipe
+module is followed into the ``pipes_cards`` it renders with), sets
 ``RECALL_PUBLIC_URL`` (the address visible from a phone) and ``RECALL_API_URL=http://127.0.0.1:5050``,
-renders a briefing with every link family (task, "N more ->", forgotten promise, question, topic,
-correction) and fails (exit 1) if any link to Recall points anywhere but the public address.
+renders a briefing with every link family (the ``/tasks`` link under the task counts, question, topic,
+correction, and the Open button's ``web_app`` URL) and fails (exit 1) if any link to Recall points
+anywhere but the public address.
 
 The base is taken the way the pipe takes it: the module's ``link_base()``; a module without it behaves like the
 pipe before K5-03, i.e. ``RECALL_API_URL``. Telegram links (``https://t.me/``) are not Recall and are not checked.
@@ -74,13 +76,28 @@ def main(argv: list[str]) -> int:
     import logging
     logging.disable(logging.CRITICAL)
     mod = _load(target)
+    if not hasattr(mod, "render"):
+        # A pipe module (app/services/pipes.py) renders through the cards module it imports:
+        # check those cards, the ones a brief from this pipe is actually built with.
+        cards = getattr(mod, "pipes_cards", None)
+        if cards is None or not hasattr(cards, "render"):
+            print(f"{target}: neither the module nor its pipes_cards has render() - nothing to check")
+            return 1
+        mod = cards
     base = mod.link_base() if hasattr(mod, "link_base") else os.environ["RECALL_API_URL"]
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         kw = {"db_path": _db(tmp), "today": date(2026, 10, 19), "words": []}
-        try:
-            text, _ = mod.render("Звід", _data(), **kw)
-        except TypeError:                      # before K5-03 base_url was mandatory
-            text, _ = mod.render("Звід", _data(), base_url=base, **kw)
+        deck = {"address": {"ok": True, "url": PUBLIC + "/tg/app"}}
+        for extra in ({"deck": deck}, {}, {"base_url": base}):   # older modules lack the newer args
+            try:
+                text, _ = mod.render("Звід", _data(), **kw, **extra)
+                break
+            except TypeError:
+                continue
+        else:
+            print(f"{target}: render() accepts none of the known argument sets")
+            return 1
+    button = ((deck.get("keyboard") or {}).get("inline_keyboard") or [[{}]])[0][0].get("web_app")
     hrefs = re.findall(r'href="([^"]+)"', text)
     bad = [h for h in hrefs if not h.startswith("https://t.me/") and not h.startswith(PUBLIC + "/")]
     if not hrefs:
@@ -88,6 +105,9 @@ def main(argv: list[str]) -> int:
         return 1
     for h in bad:
         print(f"{target}: link will not open from a phone - {h}")
+    if button and not button.get("url", "").startswith(PUBLIC + "/"):
+        print(f"{target}: the Open button will not open from a phone - {button.get('url')}")
+        bad.append(button.get("url"))
     return 1 if bad else 0
 
 

@@ -1,7 +1,9 @@
 """One-time connect links for secrets typed on a local page (in memory only).
 
 A link lives 600 s and dies on success (``consume``), on the third failed attempt or at
-expiry. ``peek`` never consumes.
+expiry. ``peek`` never consumes. The OAuth ``state`` values the google page sent to Google
+are kept here too (``remember_state`` / ``take_state``): the callback accepts only a state
+this process issued, once, within the same 600 s.
 """
 from __future__ import annotations
 
@@ -10,13 +12,14 @@ import threading
 import time
 from typing import Optional
 
-KINDS = ("mail", "anthropic_key", "calendar")
+KINDS = ("mail", "anthropic_key", "calendar", "telegram_bot", "google")
 TTL_SECONDS = 600
 MAX_FAILURES = 3
 
 _clock = time.time  # tests patch this
 _lock = threading.Lock()
 _links: dict[str, dict] = {}  # token -> link
+_states: dict[str, float] = {}  # OAuth state -> expires_at
 
 
 def _purge(now: float) -> None:
@@ -77,6 +80,24 @@ def record_failure(kind: str, token: str) -> int:
             del _links[token]
             return 0
         return left
+
+
+def remember_state(state: str) -> None:
+    """Record an OAuth ``state`` the google page is about to send to Google."""
+    now = _clock()
+    with _lock:
+        for s in [s for s, exp in _states.items() if exp <= now]:
+            del _states[s]
+        _states[state] = now + TTL_SECONDS
+
+
+def take_state(state: Optional[str]) -> bool:
+    """True once for a state ``remember_state`` recorded and that has not expired."""
+    if not state:
+        return False
+    with _lock:
+        exp = _states.pop(state, None)
+    return exp is not None and exp > _clock()
 
 
 def url_for(kind: str, token: str, port: int) -> str:

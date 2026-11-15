@@ -1,14 +1,14 @@
 # blueprints — HTTP layer (`app/blueprints/`), overview + system/events/settings/comments/documents/copilot/speakers/bookmarks
 
-18 blueprints (+`mail` 4.18.0, +`connect` 4.19.0, +`automation` 4.20.0), registered at `app.py:1067-1084` (imports :64-81) WITHOUT `url_prefix` — the full
+20 blueprints (+`mail` 4.18.0, +`connect` 4.19.0, +`automation` 4.20.0, +`miniapp` 4.39.0, +`home` 4.41.0), registered up to `app.py:1143` (`_home_bp` last; imports to :83) WITHOUT `url_prefix` — the full
 path in every route. Singletons — `from app import state`. Errors — JSON `{success,error}` + 400/401/403/404/409/500/503; the SPA reads these
 shapes and they are NOT rewritten. Newer routes add `error_code`; every `error_code` literal must be a key of `app/core/error_codes.py`
-(`tests/test_error_codes.py`). MCP normalises the shape on its side (`root-processes.md`). The auth gate itself answers with `code`, not `error_code` (`auth.py:232`).
+(`tests/test_error_codes.py`). MCP normalises the shape on its side (`root-processes.md`). The auth gate itself answers with `code`, not `error_code` (`auth.py:255,260`; 4.39.0 adds `TG_INIT_DATA_INVALID` 401).
 Other slices: `blueprints-media.md` (transcription, audio_library, youtube, recording), `blueprints-memory.md` (memory, research, telegram).
 
-last-verified: 2026-10-28 (4.38.0 connect banner keys; 4.37.0: meeting-brief, live-missed, bookmark clip, sessions counts; older passes condensed, see git history)
+last-verified: 2026-11-09 (4.42.0 google routes; 4.41.0 home-today-dark: home.py, version bump); 2026-11-02 (4.40.0 `POST /api/tg/deck/more`; 4.39.0 miniapp.py, telegram-cards, connect telegram_bot); older passes condensed, see git history
 
-**Approval gate (4.22.0, 4.24.0, 4.27.0, 4.31.0, 4.34.0 +`settings_api.disconnect_calendar` = 21 `_D_ROUTES` entries):** 19 endpoints were destructive and answer only after a native dialog (`approval_gate._D_ROUTES` :55; 4.27.0 adds `documents.import_folder`, `documents.reparse_document`, `documents.reparse_job`; `transcription.analyze_video_endpoint` is conditional, see `services-infra.md`; table and
+**Approval gate (4.22.0, 4.24.0, 4.27.0, 4.31.0, 4.34.0 +`settings_api.disconnect_calendar`, 4.42.0 +`settings_api.disconnect_google` (`google_disconnect`) = 22 `_D_ROUTES` entries, `approval_gate.py:69-94`):** 19 endpoints were destructive and answer only after a native dialog (`approval_gate._D_ROUTES` :55; 4.27.0 adds `documents.import_folder`, `documents.reparse_document`, `documents.reparse_job`; `transcription.analyze_video_endpoint` is conditional, see `services-infra.md`; table and
 order of checks — `services-infra.md`): transcription delete/bulk-delete, memory delete/merge category and tag + `start_backfill`,
 speakers delete/merge, `telegram.tg_backfill`, `settings_api.clear_anthropic_key`, `audio_library.delete_audio_download`, and four mail
 routes (`mail_accounts_delete` = `mailbox_delete`, `mail_accounts_disconnect`, `mail_backfill`, `mail_label_enrich`). They may also answer 400 `BAD_REQUEST` (+`reason`), 403 `APPROVAL_DENIED`, 409 `APPROVAL_PENDING` /
@@ -16,7 +16,7 @@ routes (`mail_accounts_delete` = `mailbox_delete`, `mail_accounts_disconnect`, `
 
 **Agent writes (4.26.0, ADR-042):** routes tell the owner's SPA from an agent with `auth.classify_request()[0] == 'ui'` (per-boot UI token); a non-ui caller is stamped `source='mcp'`. comments.py: agent create strips `weight/pinned/author/parent_id/source`, identical body within 10 min -> `{created:false}`; PATCH/DELETE/restore on a non-`mcp` row -> 403 `OWNER_AUTHORED` (`_owner_guard`); agent PATCH clears `confirmed_at`; new `POST /api/comments/<id>/confirm` is ui-only (else 403 `USE_UI`). bookmarks.py: DELETE returns `deleted_snapshot`, agent note <=2000 (`INVALID_ARGUMENT`). speakers.py: agent rename of self -> `IS_SELF`; `PATCH /api/transcriptions/<id>/speakers` for an agent takes existing speaker ids only and writes `transcription_speaker_map.source='mcp'` without touching speaker embeddings (UI path resets source to NULL). Loopback calls from `recording/autosave.py::http_json` carry the UI token so they count as `ui`.
 ## system.py (~400) — `/`, `/api/health|ready|models*|system_*|polish/*|metrics`
-- `APP_VERSION = "4.38.0"` (system.py:34; mirror `app/__init__.py:6`) — `version` in health/ready/system_info.
+- `APP_VERSION = "4.41.0"` (system.py:34; mirror in `app/__init__.py`) — `version` in health/ready/system_info.
 - 4.27.0: `POST /api/download_model` (:198) submits/joins the `model_download` job and blocks on its future, same `{success,message}` shape (+`job_id`); `POST /api/models/download-job`
   (:223, 202 `{success, job_id, created}`; unknown model 400 `UNKNOWN_MODEL`); `POST /api/system/diagnostic-package/file` (:278, `diagnostics.write_package()`, 500 `INTERNAL_ERROR` on OSError).
   `GET /diagnostic-package` (:267) streams `diagnostics.build_package()`.
@@ -49,14 +49,28 @@ event,data,ts,provenance_kind}], next, timed_out, gap, reset}`; `provenance_kind
 system. Texts `tr('automation.err.*')` (`i18n_catalog/automation.py`). Gotcha: live-segment text is returned as the ring holds it; this route applies no
 private/mask filter (neither does `/api/recording/<sid>/live-transcript`, which `get_live_transcript` proxies).
 
-## settings_api.py (~240) — `/api/settings/*` (blueprint `settings_api`, `settings_bp`)
+## home.py (44, 4.41.0) — `GET /api/home/day[?date=YYYY-MM-DD]` (blueprint `home_bp`; logic `services-calendar.md` § day_digest.py)
+Thin: parses `date` (empty = today; bad -> 400 `INVALID_ARGUMENT`, `core.home.bad_date`), passes `now` (aware, local) only when the day is today, returns `{success, **day_digest.build_day(...)}`.
+`PrivacyError` -> 503 `PRIVACY_CHECK_FAILED` (`core.home.privacy_failed`): the whole card is withheld, nothing partial. GET, so not gated or audited.
+
+## miniapp.py (~125, 4.39.0) — Telegram Mini App (blueprint `miniapp_bp`; logic `services-pipes-bot.md` § task_deck/miniapp)
+`GET /tg/app` (page: `templates/miniapp.html`, strings of `i18n_catalog/miniapp.py` as `<script type="application/json">`, `</` escaped) and `GET /tg/app/ping` -> `{recall:"miniapp"}` (the address probe). Both are outside `/api/`, so the auth gate does not see them;
+they carry `Cache-Control:no-store`, `Referrer-Policy:same-origin` and their own CSP (`PAGE_CSP`: scripts `self` + `https://telegram.org`, `frame-ancestors https://web.telegram.org`); `app.py:1107` skips the global `X-Frame-Options: DENY` for `PAGE_PATHS` only.
+API under `/api/tg/` (the one prefix where a valid `X-Telegram-Init-Data` passes the gate, `auth.py`): `GET /api/tg/deck` (`task_deck.build_deck`), `POST /api/tg/deck/more` (4.40.0, `more()` :85, `task_deck.extend`, same `{success,deck}` shape, `PrivacyError` 503), `POST /api/tg/deck/<id>/seen`, `/act {action}`, `/undo`. `_caller()`: initData verified -> source `telegram`, actor `tg:<id>`; else (the local SPA) `web`/`ui`.
+Errors (`error_code`): bad action 400 `INVALID_ARGUMENT`, not in today's deck 404 `NOT_FOUND`, refused move 409 `INVALID_TRANSITION`, undo of a non-last decision 409 `UNDO_NOT_LAST`, `PrivacyError` 503 `PRIVACY_CHECK_FAILED` (deck withheld). Texts `miniapp.err.*`.
+
+## settings_api.py (~375) — `/api/settings/*` (blueprint `settings_api`, `settings_bp`)
+4.44.0 watched folders (`settings_api.py:507-609`, logic `services-watch.md`): `GET /api/settings/watch-folders`, `POST` (D), `PATCH|DELETE (D) .../<id>`, `POST .../<id>/sync`, `GET .../<id>/files`, `GET .../record/<tid>`; `automation.py` status `pollers.watch` = `'watch_poller' in extensions` (:153).
+4.39.0 Telegram cards onboarding (:286-372, all POST are `ui`-only else 403 `USE_UI`): `GET /api/settings/telegram-cards` (`miniapp_setup.status`: 3 steps, tailscale info, serve command, `restart_needed`), `POST .../public-url {url}` (saves `RECALL_PUBLIC_URL` only after `miniapp.check_address` incl. probe passed, else 400 with `reason`),
+`POST .../bot-link` (`connect_links.issue('telegram_bot')` -> `{connect_url, expires_in, already_configured}`: the token is typed on the connect page only), `POST .../find-chat` (candidates from `/start`; refused when a chat id is set; `BotError` 502), `POST .../chat {chat_id}` (must be a fresh candidate; writes `TELEGRAM_BOT_CHAT_ID`, marks restart needed).
 `GET anthropic-key/status` (:92), `POST anthropic-key` (:99; saving is `settings_secrets.save_anthropic_key`, shared with the connect
 page), `POST anthropic-key/connect-link` (:120, 4.19.0: issues a `connect_links` `anthropic_key` link -> `{connect_url, expires_in,
 already_configured}`), `DELETE anthropic-key` (:132), `POST anthropic-key/test` (:145), `POST copilot/toggle` (:187), `GET /ui-lang`
 (:216) → `{success,value}`, `POST /ui-lang {value: auto|uk|en}` (:221; else 400 `tr('core.settings.ui_lang_invalid')`). Key/language go to
 `.env` through `env_file.set_env_var`/`unset_env_var` (`_set_env_var` :66, `_unset_env_var` :73; also set `os.environ`). An `after_request` logs `actor=mcp tool= route= status=` for `X-Recall-Actor: mcp`.
 
-## connect.py (~190, 4.19.0) — `GET|POST /connect/<kind>/<token>` (blueprint `connect_bp`; `kind` = `mail|anthropic_key|calendar`)
+## connect.py (~210, 4.19.0) — `GET|POST /connect/<kind>/<token>` (blueprint `connect_bp`; `kind` = `connect_links.KINDS` = `mail|anthropic_key|calendar|telegram_bot|google`)
+4.39.0 kind `telegram_bot`: `_post_bot` (:127) shape check (`settings_secrets.bot_token_shape_ok`), `tg_bot.get_me(secret)` BEFORE saving (a 4xx -> rejected 400, other failure 502), `settings_secrets.save_bot_token` -> `.env`, `miniapp_setup.mark_restart_needed()`, consume.
 The ONLY place a password or API key is typed. Not under `/api/`, so outside the auth gate; `_guard_ok` (:34) is its own gate: remote_addr
 `127.0.0.1|::1`, no proxy header (`auth._PROXY_HEADERS`, 4 names), `Host` loopback, and on POST `Origin` == `http://<host>` (`Origin: null` only
 with `Sec-Fetch-Site` same-origin/none, :47) else 403. Unknown kind 404; dead/expired/consumed token -> 410 page. Form field `secret`.
@@ -64,6 +78,10 @@ Mail: `ma.connect_account` (test login + LIST first); key: `settings_secrets.sav
 (3rd failure kills the link; message + attempts left, status 400/500/502); success -> `connect_links.consume`, mail page lists labels. Responses
 carry `Cache-Control:no-store`, `Referrer-Policy:same-origin`, `X-Frame-Options:DENY`; the secret is never logged or rendered back (only
 `MailError.code`/exception type are logged). Template `templates/connect.html`; texts `i18n_catalog/connect.py` (`connect.*`). 4.38.0: the banner is per kind, `tr('connect.warning.' + kind)` (`_form` :86) with keys `connect.warning.mail|anthropic_key|calendar` (a new kind needs its own key).
+
+## Google (4.42.0, google-workspace-connect-06)
+`settings_api.py:375-460`: `POST /api/settings/google/connect-link` (issues kind `google` -> `{connect_url, expires_in, client_configured}`), `GET /api/settings/google` (accounts with mail/calendar/Drive state, `drive_files` count; never a token), `PATCH /api/settings/google/<id> {drive_enabled}` (bool else 400 `INVALID_ARGUMENT`; triggers `extensions['drive_poller']`), `DELETE /api/settings/google/<id>` (GATED D `google_disconnect`: `drive_enabled` off, token dropped+revoked, labels off, calendar source disabled; records stay; summary `approval_summaries._google_disconnect`, kind `google_account`).
+`connect.py:93-205`: kind `google` form takes `client_id` + secret (`google_auth.save_client`) then redirects to Google (`begin_auth`); `GET /connect/google/callback` checks state, `finish_auth`, `ma.add_google_account`, `google_gmail.list_labels` -> `upsert_folders`, calendar source; errors `connect.err.google*` (consent `error` echoed only if `^[a-z_]{1,64}$`). `mail.py`: `_GOOGLE_ERRORS` maps GoogleError codes to 409/403/502/429 with `mail.err.google*`; `GET` folders of a google account use `google_gmail.list_labels`; `DELETE /accounts/<id>` on a google row is refused with the gated settings route. New codes in `error_codes.py:127-134` (+`DRIVE_POLLER_OFF` 503).
 
 ## Calendars (4.34.0, k6-calendar-ics) — in `settings_api.py` :236-283 and `connect.py`
 `GET /api/settings/calendars` (sources with `configured`/`events`, `sync_running` = `calendar_poller` in extensions; never the address),
@@ -75,7 +93,7 @@ carry `Cache-Control:no-store`, `Referrer-Policy:same-origin`, `X-Frame-Options:
 ## i18n in the HTTP layer (english-i18n, 4.16.0)
 All error/status texts in `jsonify` — `tr('<area>.<key>', **vars)` / `tr_n` (`app/core/i18n.py`; language = `request_lang()`:
 `X-Recall-Lang` → `RECALL_UI_LANG` → uk). Catalog `app/core/i18n_catalog/<area>.py` (`MESSAGES`: `core|capture|transcript|settings|library|
-knowledge|telegram|mail|connect|automation` + `svc_*` service modules; duplicate key → `ValueError` at import, `__init__.py:25-36`). Catch-all 500
+knowledge|telegram|mail|connect|automation|miniapp` + `svc_*` service modules; duplicate key → `ValueError` at import, `__init__.py:25-36`). Catch-all 500
 (`error_handlers.py:64`) — `tr("core.error.internal")`. Services' SSE is filtered by `localize_sse` (`research.py:141`, `memory.py:858`).
 Logs/exception texts are English. Guard: `tests/test_i18n_coverage.py` (no Cyrillic in `jsonify`).
 
@@ -118,7 +136,7 @@ An `after_request` logs `actor=mcp tool= route= status=`. Logic — `services-ma
   `COPILOT_MOVE_FAILED` with `ended_from:true`. `CopilotBusyError` → 409 `COPILOT_BUSY`; several live recordings without `session_id` →
   `AMBIGUOUS_SESSION`.
 
-## speakers.py — `/api/speakers/*`, `PATCH /api/transcriptions/<id>/speakers`; casefold in Python (Cyrillic-safe).
+## speakers.py — `/api/speakers/*`, `PATCH /api/transcriptions/<id>/speakers`; casefold in Python (Cyrillic-safe). `GET /api/speakers` returns `{speakers (first `limit`<=50), total}` where `total` = all matches of `q` BEFORE the limit (:140), so `total` can exceed `len(speakers)`.
 
 ## bookmarks.py (~190) — `/api/transcription/<id>/bookmarks`, `/api/bookmarks/<id>`, `/api/saved-searches[/<id>[/use]]`
 UNIQUE (transcription_id, segment_index); the saved query is stored as JSON.

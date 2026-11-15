@@ -529,3 +529,86 @@ def test_non_ui_force_cannot_redownload(client, db, queue):
     r = client.post("/api/audio/download", json=body, headers=UI)
     assert r.get_json()["status"] == "started"
     assert queue.kinds() == ["audio_download"]
+
+
+# ------------------------------------------------------------------ no-claude-force-reparse-02
+
+SECRET = "Hunter2Secret!"
+
+
+def _secret_doc(db, tmp_path, name, *, mark=None):
+    original = tmp_path / name
+    original.write_text(f"# Нотатки\n\nДоступ до порталу.\npassword: {SECRET}\n", encoding="utf-8")
+    with get_db_connection(db) as c:
+        tid = c.execute(
+            "INSERT INTO transcriptions (source_type, source_name, original_filename, file_path, "
+            "transcript_text, mail_enrich) VALUES ('document', ?, ?, ?, 'старий текст', ?)",
+            (name, name, str(original), mark)).lastrowid
+        c.commit()
+    return tid
+
+
+def _link(db, sql, args):
+    with get_db_connection(db) as c:
+        c.execute(sql, args)
+        c.commit()
+
+
+@pytest.fixture
+def no_jobs(monkeypatch):
+    from app.services import document_ingest
+    calls = {"claude": [], "embed": []}
+    monkeypatch.setattr(document_ingest, "submit_enrichment",
+                        lambda tid, d, force=False: calls["claude"].append(tid) or "queued")
+    monkeypatch.setattr(document_ingest, "_embed_only", lambda d, tid: calls["embed"].append(tid) or "queued")
+    return calls
+
+
+def test_reparse_masks_records_from_masking_channels_and_keeps_a_hand_upload(db, tmp_path, no_jobs):
+    drive = _secret_doc(db, tmp_path, "drive.md")
+    _link(db, "INSERT INTO drive_files (account_id, file_id, transcription_id, status, seen_at) "
+              "VALUES (1, 'f1', ?, 'created', '2026-11-11')", (drive,))
+    attach = _secret_doc(db, tmp_path, "attach.md")
+    _link(db, "INSERT INTO mail_attachments (email_tid, document_tid, filename) VALUES (999, ?, 'attach.md')",
+          (attach,))
+    watched = _secret_doc(db, tmp_path, "watched.md")
+    with get_db_connection(db) as c:
+        fid = c.execute("INSERT INTO watched_folders (path, path_key, enrich, created_at) "
+                        "VALUES ('C:/on', 'c:/on', 1, '2026-11-11')").lastrowid
+        c.execute("INSERT INTO watched_files (folder_id, rel_path, rel_key, transcription_id, status, "
+                  "first_seen_at) VALUES (?, 'watched.md', 'watched.md', ?, 'synced', '2026-11-11')",
+                  (fid, watched))
+        c.commit()
+    plain = _secret_doc(db, tmp_path, "plain.md")
+    for tid in (drive, attach, watched, plain):
+        documents_mod.reparse(db, tid)
+    for tid in (drive, attach, watched):
+        text = _text(db, tid)
+        assert SECRET not in text and "Доступ до порталу" in text, f"no-claude-02: re-read of {tid} unmasked"
+    assert SECRET in _text(db, plain)
+
+
+def test_reparse_of_a_marked_record_is_embed_only(db, tmp_path, no_jobs):
+    marked = _secret_doc(db, tmp_path, "off.md", mark=0)
+    plain = _secret_doc(db, tmp_path, "plain.md")
+    body = documents_mod.reparse(db, marked)
+    assert "Доступ до порталу" in _text(db, marked) and body["transcription_id"] == marked
+    assert no_jobs["claude"] == [] and no_jobs["embed"] == [marked], \
+        "no-claude-02: re-read of a marked record went to Claude"
+    documents_mod.reparse(db, plain)
+    assert no_jobs["claude"] == [plain]
+
+
+@pytest.mark.parametrize("lang", ["uk", "en"])
+def test_reparse_dialog_says_no_claude_for_a_marked_record(client, db, tmp_path, dialog_stub, monkeypatch, lang):
+    monkeypatch.setenv("RECALL_UI_LANG", lang)
+    marked = _secret_doc(db, tmp_path, "off.md", mark=0)
+    plain = _secret_doc(db, tmp_path, "plain.md")
+    client.post(f"/api/documents/{marked}/reparse")
+    text = dialog_stub.calls[-1][1]
+    assert tr("approvals.impact.document_reparse_no_claude", lang=lang) in text, \
+        "no-claude-02: dialog promises a paid enrichment for a marked record"
+    assert tr("approvals.impact.document_reparse", lang=lang, count=1) not in text
+    approval_gate.reset_counters()
+    client.post(f"/api/documents/{plain}/reparse")
+    assert tr("approvals.impact.document_reparse", lang=lang, count=1) in dialog_stub.calls[-1][1]

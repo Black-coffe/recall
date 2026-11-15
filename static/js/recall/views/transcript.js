@@ -83,6 +83,7 @@
                     ${t.description ? `<p class="rc-record__desc" id="rcRecordDesc">${U.esc(t.description)}</p>` : ''}
                     <div id="rcRecTax"></div>
                     ${provenanceHTML(t)}
+                    ${t.source_type === 'document' ? '<div id="rcWatchNote"></div>' : ''}
                 </div>
                 <div class="rc-record__actions">
                     <div class="rc-seg-toggle" id="rcViewToggle">
@@ -101,7 +102,7 @@
                     <button class="rc-btn rc-btn--sm" id="rcPolish"><i class="fa-solid fa-wand-magic-sparkles"></i> ${T('transcript.polish')}</button>
                     <button class="rc-btn rc-btn--sm" id="rcSummary"><i class="fa-solid fa-list-check"></i> ${T('transcript.summary')}</button>
                     <button class="rc-btn rc-btn--sm rc-btn--video-hidden" id="rcVideoBtn" style="display:none"><i class="fa-solid fa-film"></i> <span id="rcVideoBtnLbl">${T('transcript.video.analyze')}</span></button>
-                    <label id="rcVisionClaudeWrap" style="display:none;align-items:center;gap:4px;font-size:.82em;color:#777;cursor:pointer" title="${T('transcript.video.visionTitle')}"><input type="checkbox" id="rcVisionClaude" style="margin:0">${T('transcript.video.claudeDesc')}</label>
+                    <label id="rcVisionClaudeWrap" style="display:none;align-items:center;gap:4px;font-size:.82em;color:var(--rc-ink-3);cursor:pointer" title="${T('transcript.video.visionTitle')}"><input type="checkbox" id="rcVisionClaude" style="margin:0">${T('transcript.video.claudeDesc')}</label>
                     <button class="rc-btn rc-btn--sm" data-pp="translate"><i class="fa-solid fa-language"></i> ${T('transcript.translate')}</button>
                     <button class="rc-btn rc-btn--sm" data-pp="topics"><i class="fa-solid fa-tags"></i> ${T('transcript.topics')}</button>
                     <button class="rc-btn rc-btn--sm" data-pp="wordcloud"><i class="fa-solid fa-cloud"></i> ${T('transcript.wordcloud')}</button>
@@ -195,6 +196,7 @@
         updateCmCount(ctx, id);
         bindCategoryEditor(ctx, id, t);
         renderTaxonomy(ctx, id, t);
+        if (t.source_type === 'document') loadWatchNote(ctx, id);
 
         // polish + summarize (existing endpoints, native)
         ctx.mount.querySelector('#rcPolish').addEventListener('click', () => doPolish(ctx, id));
@@ -235,7 +237,7 @@
             if (s && s.configured) {
                 chip.innerHTML = `<i class="fa-solid fa-circle" style="font-size:7px;color:var(--rc-ok)"></i> ${T('transcript.keyOk')}`;
             } else {
-                chip.innerHTML = `<a href="/settings" style="color:var(--rc-warn,#b07a16)"><i class="fa-solid fa-triangle-exclamation"></i> ${T('transcript.keyMissing')}</a>`;
+                chip.innerHTML = `<a href="/settings" style="color:var(--rc-warn)"><i class="fa-solid fa-triangle-exclamation"></i> ${T('transcript.keyMissing')}</a>`;
             }
         } catch (_) { chip.innerHTML = ''; }   // best-effort — not critical for viewing the transcript
     }
@@ -639,6 +641,29 @@
         return `<div class="rc-prov">${c.join('')}</div>`;
     }
 
+    // ---- watched-folder notice (watched-folders-06) ----
+    // Best-effort: a failed request shows nothing; a stale answer is dropped by isCurrent().
+    function fmtMissing(s) {
+        if (!s) return '';
+        const str = String(s).replace(' ', 'T');
+        const d = new Date(/[zZ]$|[+\-]\d{2}:?\d{2}$/.test(str) ? str : str + 'Z');
+        return isNaN(d) ? String(s) : R.i18n.date(d, { year: 'numeric', month: 'short', day: 'numeric' });
+    }
+
+    async function loadWatchNote(ctx, id) {
+        let s;
+        try { s = await R.api.get('/api/settings/watch-folders/record/' + id); }
+        catch (_) { return; }
+        if (!ctx.isCurrent()) return;
+        const box = ctx.mount.querySelector('#rcWatchNote');
+        if (!box || !s || !s.watched) return;
+        const origin = `<span class="rc-mono">${U.esc(s.folder_path || '')}</span> / <span class="rc-mono">${U.esc(s.rel_path || '')}</span>`;
+        const missing = s.original_missing
+            ? `<div class="rc-watchnote__miss"><i class="fa-solid fa-triangle-exclamation"></i> ${T('transcript.watch.missing', { date: U.esc(fmtMissing(s.missing_since)) })}</div>`
+            : '';
+        box.innerHTML = `<div class="rc-watchnote"><div>${T('transcript.watch.from')} ${origin}</div>${missing}</div>`;
+    }
+
     // ---- transcript body ----
     function renderBody(ctx, t) {
         const box = ctx.mount.querySelector('#rcTranscriptBody');
@@ -1005,7 +1030,9 @@
             try { await R.api.bookmarkDelete(bookmarks[idx].id); delete bookmarks[idx]; UI.toast(T('transcript.bm.removed'), 'info'); afterBookmarkChange(ctx, t); }
             catch (e) { UI.toast(e.message, 'error'); }
         } else {
-            const note = (await UI.promptModal({ title: T('transcript.bm.modalTitle'), label: T('transcript.bm.noteOptional'), maxlength: 300 }) || '').trim();
+            const answer = await UI.promptModal({ title: T('transcript.bm.modalTitle'), label: T('transcript.bm.noteOptional'), maxlength: 300 });
+            if (answer === null || answer === undefined) return;  // cancelled: no bookmark
+            const note = String(answer).trim();
             try { const r = await R.api.bookmarkCreate(data.id, idx, note || undefined); bookmarks[idx] = { id: r.id, note: note || '' }; UI.toast(T('transcript.bm.added'), 'success'); afterBookmarkChange(ctx, t); }
             catch (e) { UI.toast(e.message, 'error'); }
         }
@@ -1373,11 +1400,19 @@
         </div>`;
     }
 
+    // The polished view exports the polished prose for the text formats; it has no
+    // timings, so segments are dropped there. SRT and JSON keep the segment track.
+    function exportPayload(fmt, t) {
+        const polished = mode === 'polished' && t.polished_text && t.polished_text.trim();
+        if (!polished || fmt === 'srt' || fmt === 'json') return t;
+        return Object.assign({}, t, { text: t.polished_text, segments: [] });
+    }
+
     async function doExport(fmt, t) {
         try {
             const res = await fetch(R.api.exportUrl(fmt), {
                 method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, R.api.uiHeaders()),
-                body: JSON.stringify(t),
+                body: JSON.stringify(exportPayload(fmt, t)),
             });
             if (!res.ok) throw new Error('HTTP ' + res.status);
             const blob = await res.blob();

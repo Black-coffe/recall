@@ -113,3 +113,72 @@ MESSAGES: dict = {
         "en": "You can close this tab.",
     },
 }
+MESSAGES.update({
+    "connect.title.telegram_bot": {
+        "uk": "Токен Telegram-бота",
+        "en": "Telegram bot token",
+    },
+    "connect.warning.telegram_bot": {
+        "uk": "Продовжуйте лише якщо ви самі створили цього бота в @BotFather і хочете його підключити.",
+        "en": "Only continue if you created this bot in @BotFather and want to connect it.",
+    },
+    "connect.label.botSecret": {
+        "uk": "Токен бота",
+        "en": "Bot token",
+    },
+    "connect.done.telegram_bot": {
+        "uk": "Бота підключено. Перезапустіть Recall, щоб кнопки в Telegram запрацювали.",
+        "en": "Bot connected. Restart Recall so the Telegram buttons start working.",
+    },
+})
+# google-workspace-connect-06: the OAuth client page and Google's callback
+MESSAGES.update({
+    "connect.title.google": {
+        "uk": "Підключення акаунта Google",
+        "en": "Connect a Google account",
+    },
+    "connect.warning.google": {
+        "uk": "Продовжуйте лише якщо ви самі попросили підключити цей акаунт Google. Далі відкриється вхід Google.",
+        "en": "Only continue if you asked to connect this Google account. Google's sign-in opens next.",
+    },
+    "connect.label.googleClientId": {
+        "uk": "Ідентифікатор клієнта OAuth (…apps.googleusercontent.com)",
+        "en": "OAuth client ID (…apps.googleusercontent.com)",
+    },
+    "connect.label.googleSecret": {
+        "uk": "Секрет клієнта",
+        "en": "Client secret",
+    },
+    "connect.err.googleClient": {
+        "uk": "Це не ідентифікатор клієнта Google (має закінчуватися на .apps.googleusercontent.com) або секрет порожній.",
+        "en": "This is not a Google client ID (it ends with .apps.googleusercontent.com) or the secret is empty.",
+    },
+    "connect.err.googleRefused": {
+        "uk": "Google не дав доступу: {code}.",
+        "en": "Google did not grant access: {code}.",
+    },
+    "connect.err.googleState": {
+        "uk": "Ця відповідь Google не належить до входу, який почав Recall, або вже використана. Почніть підключення знову.",
+        "en": "This Google reply does not belong to a sign-in Recall started, or it was already used. Start the connection again.",
+    },
+    "connect.err.googleAuth": {
+        "uk": "Не вдалося завершити вхід Google: {code}.",
+        "en": "Could not finish the Google sign-in: {code}.",
+    },
+    "connect.err.googleLabels": {
+        "uk": "Акаунт підключено, але ярлики не отримано: {code}. Оновіть їх пізніше на екрані «Пошта».",
+        "en": "The account is connected, but its labels were not read: {code}. Refresh them later on the Mail screen.",
+    },
+    "connect.err.googleCalendar": {
+        "uk": "Календар не підключено: календар iCal з такою назвою вже є.",
+        "en": "The calendar was not connected: an iCal calendar with this name already exists.",
+    },
+    "connect.done.google": {
+        "uk": "Акаунт {address} підключено, лише читання. Знайдені ярлики:",
+        "en": "Account {address} connected, read-only. Labels found:",
+    },
+    "connect.done.googleHint": {
+        "uk": "Календар і INBOX увімкнено, Диск вимкнено: увімкніть його в Налаштуваннях → Google; інші ярлики вмикаються на екрані «Пошта».",
+        "en": "Calendar and INBOX on, Drive off: enable it in Settings → Google; other labels are enabled on the Mail screen.",
+    },
+})

@@ -1,30 +1,33 @@
 # services — embeddings, re-embed, summaries
 
-last-verified: 2026-10-15
+last-verified: 2026-11-12
 
 Part of `app/services/*`; hub — [services.md](services.md).
 
 ## embeddings.py
-- Model/version: `EMBED_MODEL` (env, default `intfloat/multilingual-e5-large`, `:57`), `EMBED_VERSION` (int env, default `2`,
-  `:87`; the live epoch is set in `.env`, ADR-016 not revisited). `embed_text()/embed_texts()/embed_query()`.
+- Model/version: `EMBED_MODEL` (env, default `intfloat/multilingual-e5-large`, `:61`), `EMBED_VERSION` (int env, default `2`,
+  `:91`; the live epoch is set in `.env`, ADR-016 not revisited). `embed_text()/embed_texts()/embed_query()`.
   Lazy singleton + lock; ~/.cache/huggingface cache ~2.2GB; mute-mode if torch is missing.
 - Chunkers: `_chunk_from_segments` (audio), `_chunk_from_blocks` (documents, page/section), `_chunk_from_text`. The audio
   chunk boundary is a speaker change or a pause ≥1.5 s with ≥350 of the speaker's OWN characters; `_MAX_CHARS=1000` is only a safety net; overlap ≤150
   chars only on a break at the limit.
 - A change of chunking/model = bump `EMBED_VERSION` → re-embed (via `reembed.py`); after a mass pass
   `enrichment.optimize_chunk_index()` merges the `chunks_fts` segments (without it search goes 9 s → 64 s).
-- `_style_for(model_name)` (`:126`): prefix style by the model FAMILY from its name (there is no separate env): `e5` (`query:`/`passage:`),
+- Scale monitor (T6.6): `check_vector_scale(db_path)` (`:198`) → `{chunk_count, threshold, over_threshold}`; threshold
+  `RECALL_VECTOR_WARN_THRESHOLD` (default 250000, `:194`). Observation only: it warns that the resident matrix
+  (`retrieval._VectorCache`) is brute-force and says to plan sqlite-vec (ROADMAP N18) if p95 vector latency exceeds 100 ms.
+- `_style_for(model_name)` (`:130`): prefix style by the model FAMILY from its name (there is no separate env): `e5` (`query:`/`passage:`),
   `qwen3` (query — `Instruct: {task}\nQuery: {q}`, passage without a prefix), `plain`; all use `normalize_embeddings=True`.
   `EMBED_DIM` defaults to 1024 until lazy loading, then `_apply_model_dim()` replaces it with the actual value.
-- `build_context_prefix(meta, chunk)` (`:671`, contract C4): line 1 — `[тип] назва|чат · дата · спікер|автор ·
+- `build_context_prefix(meta, chunk)` (`:675`, contract C4): line 1 — `[тип] назва|чат · дата · спікер|автор ·
   напрямок → проєкт · нитка: label|стор. N` (empty ones are skipped; the title via `record_meta.display_name`; the direction path
   for ALL types, BEFORE the type tail); a `теги: a, b` line (≤5, the whole line ≤60 chars, cut at a whole tag); then
   `опис: {…}` (`_PREFIX_DESCRIPTION_MAX=300`, line breaks → spaces); then `summaries.unit_summary_line()`. The embedder input =
   `prefix + "\n" + text`; `chunks.text` is text only, `chunks.context_prefix` (v43) is a separate column, it does
   NOT end up in citations/export/threads. A record without a direction and tags gives a prefix byte-identical to epoch 2. `_load_prefix_meta` — one SELECT
   (`category.name`+`parent.name`+`GROUP_CONCAT(tags.name, char(31))`, separator U+001F, because a comma is allowed in a tag name).
-- Epochs (contract C3): `PREFIX_FORMAT = 2` (a fact of the CODE; 1 = before the spec, `:102`) + the table `embedding_epochs(model, version,
-  prefix_format)` (v46, `migrations.py:1896`; backfill — everything before v46 is format 1). `epoch_status(conn)` (`:876`) →
+- Epochs (contract C3): `PREFIX_FORMAT = 2` (a fact of the CODE; 1 = before the spec, `:106`) + the table `embedding_epochs(model, version,
+  prefix_format)` (v46, `migrations.py:1896`; backfill — everything before v46 is format 1). `epoch_status(conn)` (`:880`) →
   `{ok, reason, pair, db_format}` (`reason`: `ok|format_mismatch|new_epoch`); `chunk_and_embed_transcription` on
   `format_mismatch` does `logger.error` and REFUSES to write chunks; `new_epoch` → `register_epoch()` in the same transaction.
   CLI `python -m app.services.reembed epoch-check [--db PATH]` — read-only, exit 0 (`ok`/`new_epoch`) or 1; it reads

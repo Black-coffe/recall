@@ -139,6 +139,8 @@ REM One-time QR login (creates telegram.session)
 
 After that `app.py` starts the listener automatically; chat selection is in the UI (the «Telegram» tab).
 
+Task cards in Telegram (a daily deck of tasks with buttons, optionally as a small app on your phone): follow the step-by-step guide [docs/telegram-setup.md](docs/telegram-setup.md) (bot, Tailscale, check) or open Settings -> Telegram cards.
+
 > The README is checked by the test `tests/test_install_docs.py`: every install command must match
 > `requirements.txt` and `.env.example`. If you change a dependency, change it here too, otherwise the test is red.
 

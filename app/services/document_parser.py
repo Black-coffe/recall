@@ -52,7 +52,7 @@ from app.utils.proc import silence_pytesseract_console_windows
 logger = logging.getLogger(__name__)
 
 # Bump when the parsing logic changes → re-parse stale documents (16E).
-PARSER_VERSION = 1
+PARSER_VERSION = 2  # 2: PPTX tables/charts and PDF tables as markdown (doc-visuals-01)
 
 # If a PDF text layer has fewer characters per page than this, it is probably a scan without a
 # text layer (OCR needed, Phase 16D). We flag it in meta, but still
@@ -280,6 +280,35 @@ def _parse_docx(path: str) -> dict:
     return {"text": text, "page_count": None, "meta": {}}
 
 
+def _pdf_page_tables(page) -> list[str]:
+    """Markdown for every table PyMuPDF's find_tables() sees on a page.
+
+    find_tables() swallows its own errors and returns None; extract() reads module-level
+    character lists that the next find_tables() call clears, so tables are extracted right here.
+    Tables under 2x2 or with no non-empty cell (e.g. a grid on a page without a text layer)
+    are dropped."""
+    try:
+        finder = page.find_tables()
+    except Exception:
+        logger.debug("find_tables failed on a PDF page", exc_info=True)
+        return []
+    out: list[str] = []
+    for tab in (getattr(finder, "tables", None) or []):
+        try:
+            rows = tab.extract() or []
+        except Exception:
+            logger.debug("PDF table extraction failed", exc_info=True)
+            continue
+        if len(rows) < 2 or max((len(r) for r in rows), default=0) < 2:
+            continue
+        if not any(_md_cell(c) for r in rows for c in r):
+            continue
+        md, _, _ = _rows_to_markdown(rows)
+        if md:
+            out.append(md)
+    return out
+
+
 def _parse_pdf(path: str) -> dict:
     """.pdf - per-page text extraction via PyMuPDF (fitz)."""
     try:
@@ -303,6 +332,11 @@ def _parse_pdf(path: str) -> dict:
                 if len(otext) > len(ptext):
                     ptext = otext
                     ocr_pages += 1
+            # Tables are appended after the page text, which stays as it is (plan A10):
+            # a falsely detected table must never cost text.
+            tables_md = _pdf_page_tables(page)
+            if tables_md:
+                ptext = "\n\n".join([t for t in [ptext, *tables_md] if t])
             pages.append(ptext)
             if ptext:
                 # Provenance (Phase 16B): every non-empty page is a separate block.
@@ -316,6 +350,75 @@ def _parse_pdf(path: str) -> dict:
     if page_count and len(text) < _PDF_MIN_CHARS_PER_PAGE * page_count and not ocr_on:
         meta["needs_ocr"] = True
     return {"text": text, "page_count": page_count, "blocks": blocks, "meta": meta}
+
+
+def _md_value(v) -> str:
+    """Chart value → text: None → empty, a whole float without the trailing `.0`."""
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def _pptx_chart_markdown(chart) -> str:
+    """Chart → its title line + one markdown table per plot (categories in the first
+    column, one column per series). Only cached values stored in the file are read;
+    `chart_title`/`text_frame` add XML when absent, so presence is checked first."""
+    parts: list[str] = []
+    if chart.has_title and chart.chart_title.has_text_frame:
+        title = " ".join((chart.chart_title.text_frame.text or "").split())
+        if title:
+            parts.append(title)
+    for plot in chart.plots:
+        cats = [c.label for c in plot.categories]  # None-padded by python-pptx → ""
+        series = [(s.name or "", list(s.values)) for s in plot.series]
+        if not series:
+            continue
+        n = max([len(cats)] + [len(v) for _, v in series])
+        if n == 0:
+            continue
+        header = ([""] if cats else []) + [name for name, _ in series]
+        rows = [header]
+        for i in range(n):
+            row = [cats[i] if i < len(cats) else ""] if cats else []
+            row += [_md_value(v[i]) if i < len(v) else "" for _, v in series]
+            rows.append(row)
+        md, _, _ = _rows_to_markdown(rows)
+        if md:
+            parts.append(md)
+    return "\n\n".join(parts)
+
+
+def _pptx_shape_tables(shape) -> list[str]:
+    """Markdown of the tables and charts in a shape (groups walked recursively).
+    A table or chart that cannot be read is skipped with a debug log."""
+    if getattr(shape, "shapes", None) is not None and not getattr(shape, "has_text_frame", False):
+        try:
+            children = list(shape.shapes)
+        except Exception:
+            logger.debug("pptx group shape not readable", exc_info=True)
+            return []
+        out: list[str] = []
+        for child in children:
+            out.extend(_pptx_shape_tables(child))
+        return out
+    if getattr(shape, "has_table", False):
+        try:
+            rows = [[cell.text for cell in row.cells] for row in shape.table.rows]
+            md, _, _ = _rows_to_markdown(rows)
+            return [md] if md else []
+        except Exception:
+            logger.debug("pptx table not readable, skipped", exc_info=True)
+            return []
+    if getattr(shape, "has_chart", False):
+        try:
+            md = _pptx_chart_markdown(shape.chart)
+            return [md] if md else []
+        except Exception:
+            logger.debug("pptx chart not readable, skipped", exc_info=True)
+            return []
+    return []
 
 
 def _parse_pptx(path: str) -> dict:
@@ -345,6 +448,7 @@ def _parse_pptx(path: str) -> dict:
         lines: list[str] = []
         for shape in slide.shapes:
             if not getattr(shape, "has_text_frame", False):
+                lines.extend(_pptx_shape_tables(shape))
                 continue
             txt = (shape.text_frame.text or "").strip()
             if not txt:

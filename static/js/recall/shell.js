@@ -37,6 +37,13 @@
             }
         });
 
+        // Theme toggle: system -> light -> dark -> system (theme.js owns the state).
+        const themeBtn = document.getElementById('rcThemeToggle');
+        if (themeBtn && window.RecallTheme) {
+            window.RecallTheme.updateButton();
+            themeBtn.addEventListener('click', () => window.RecallTheme.toggle());
+        }
+
         // First-run onboarding (T5.3) + its permanent re-open entry point.
         const onbTrigger = document.getElementById('rcOnbTrigger');
         if (onbTrigger && R.onboarding) onbTrigger.addEventListener('click', () => R.onboarding.open());

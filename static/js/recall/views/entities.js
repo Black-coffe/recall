@@ -122,6 +122,7 @@
             });
             if (!ctx.isCurrent()) return;
             entTotal = data.total || 0;
+            if (replace) paintTypeCounts(ctx, data.type_counts || {}, data.type_counts_all || data.type_counts || {});
             const rows = data.entities || [];
             entRows = replace ? rows.slice() : entRows.concat(rows);
             renderEntities(ctx);
@@ -130,6 +131,24 @@
             listEl.innerHTML = UI.error(err && err.message, { retry: true });
             UI.bindErrorRetry(listEl, () => fetchEntities(ctx, replace));
         }
+    }
+
+    // Type chips carry how many entities each type holds under the current
+    // filters (direction/tags/period/search): the significant ones the list
+    // shows, plus the full count with one-off entities when it differs.
+    // "all" is the sum over types.
+    function paintTypeCounts(ctx, counts, countsAll) {
+        const sum = (o) => Object.values(o).reduce((a, n) => a + (n || 0), 0);
+        ctx.mount.querySelectorAll('#rcEntTypes .rc-chip').forEach(b => {
+            const t = b.dataset.t;
+            const n = t ? (counts[t] || 0) : sum(counts);
+            const all = t ? (countsAll[t] || 0) : sum(countsAll);
+            let el = b.querySelector('.rc-chip__n');
+            if (!el) { el = document.createElement('span'); el.className = 'rc-chip__n'; b.append(' ', el); }
+            const v = { n: R.i18n.num(n), all: R.i18n.num(all) };
+            el.textContent = all > n ? T('knowledge.ent.chipOf', v) : v.n;
+            b.title = all > n ? T('knowledge.ent.chipOfTitle', v) : '';
+        });
     }
 
     function renderEntities(ctx) {

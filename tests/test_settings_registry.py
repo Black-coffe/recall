@@ -351,3 +351,76 @@ class TestWave4ClientSettings:
         for line in ("# MEETING_BRIEF_ENABLED=1", "# MEETING_BRIEF_LEAD_MINUTES=15",
                      "# LIVE_MISSED_BUDGET_USD=0.10", "# RECORDING_CONSENT_REMINDER=1"):
             assert line in text.splitlines(), line
+
+
+class TestGoogleSettings:
+    """google-workspace-connect-01: the Google group of the registry (Drive poller knobs)."""
+
+    EXPECTED = {
+        "GOOGLE_DRIVE_ENABLED": ("bool", "1"),
+        "GOOGLE_DRIVE_POLL_MINUTES": ("int", "30"),
+        "GOOGLE_DRIVE_DAYS": ("int", "30"),
+        "GOOGLE_DRIVE_MAX_MB": ("int", "25"),
+    }
+
+    def test_keys_defaults_and_group(self):
+        reg = settings.by_name()
+        for name, (kind, default) in self.EXPECTED.items():
+            s = reg[name]
+            assert (s.kind, s.default, s.group) == (kind, default, "Google"), name
+            assert s.doc.strip() and s.gates.strip() and (s.doc + s.gates).isascii(), name
+
+    def test_env_example_lists_the_google_keys(self):
+        lines = (REPO_ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+        for name, (_, default) in self.EXPECTED.items():
+            assert f"# {name}={default}" in lines, name
+
+
+class TestWatchSettings:
+    """watched-folders-01: the Watched folders group of the registry (poller knobs, plan C3)."""
+
+    EXPECTED = {
+        "WATCH_ENABLED": ("bool", "1"),
+        "WATCH_POLL_MINUTES": ("int", "10"),
+        "WATCH_MAX_MB": ("int", "50"),
+        "WATCH_MAX_FILES_PER_PASS": ("int", "200"),
+        "WATCH_SETTLE_SECONDS": ("int", "120"),
+    }
+
+    def test_keys_defaults_and_group(self):
+        reg = settings.by_name()
+        for name, (kind, default) in self.EXPECTED.items():
+            s = reg[name]
+            assert (s.kind, s.default, s.group) == (kind, default, "Watched folders"), name
+            assert s.doc.strip() and s.gates.strip() and (s.doc + s.gates).isascii(), name
+
+    def test_env_example_lists_the_watch_keys(self):
+        lines = (REPO_ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+        assert "# --- Watched folders ---" in lines
+        for name, (_, default) in self.EXPECTED.items():
+            assert f"# {name}={default}" in lines, name
+
+
+class TestDocVisionSettings:
+    """doc-visuals-03: the Document pictures group of the registry (plan C4)."""
+
+    EXPECTED = {
+        "DOC_VISION_BACKEND": ("str", "auto"),
+        "DOC_VISION_MODEL_CLAUDE": ("str", "claude-haiku-5-5"),
+        "DOC_VISION_MIN_PX": ("int", "150"),
+        "DOC_VISION_MAX_PER_DOC": ("int", "40"),
+        "DOC_VISION_REPEAT_PAGES": ("int", "3"),
+    }
+
+    def test_keys_defaults_and_group(self):
+        reg = settings.by_name()
+        for name, (kind, default) in self.EXPECTED.items():
+            s = reg[name]
+            assert (s.kind, s.default, s.group) == (kind, default, "Document pictures"), name
+            assert s.doc.strip() and s.gates.strip() and (s.doc + s.gates).isascii(), name
+
+    def test_env_example_lists_the_doc_vision_keys(self):
+        lines = (REPO_ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+        assert "# --- Document pictures ---" in lines
+        for name, (_, default) in self.EXPECTED.items():
+            assert f"# {name}={default}" in lines, name

@@ -90,7 +90,7 @@ def test_pause_resume_catch_reads_state():
 
 
 def test_sw_version_bumped():
-    assert "const VERSION = 'recall-v97';" in SW_JS.read_text(encoding="utf-8")
+    assert "const VERSION = 'recall-v103';" in SW_JS.read_text(encoding="utf-8")
 
 
 # ---- wave4-client-calls-07: consent line, "What did I miss", the started plate ----

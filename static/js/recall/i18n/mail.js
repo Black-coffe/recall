@@ -48,6 +48,11 @@ Recall.i18n.add('mail', {
         "mail.err.folderMissing": "Ярлик не знайдено в скриньці.",
         "mail.err.protocol": "Помилка протоколу IMAP.",
         "mail.err.unknown": "Помилка синхронізації.",
+        "mail.google.badge": "Google",
+        "mail.google.ok": "Акаунт Google підключено",
+        "mail.google.notConnected": "Потрібен повторний вхід у Google",
+        "mail.google.reauth": "Потрібен повторний вхід — відкрийте Налаштування → Google",
+        "mail.google.settingsLink": "Налаштування → Google",
     },
     en: {
         "mail.nav": "Mail",
@@ -97,5 +102,10 @@ Recall.i18n.add('mail', {
         "mail.err.folderMissing": "The label was not found in the mailbox.",
         "mail.err.protocol": "IMAP protocol error.",
         "mail.err.unknown": "Sync error.",
+        "mail.google.badge": "Google",
+        "mail.google.ok": "Google account connected",
+        "mail.google.notConnected": "Google sign-in needed again",
+        "mail.google.reauth": "Sign in again — open Settings → Google",
+        "mail.google.settingsLink": "Settings → Google",
     },
 });

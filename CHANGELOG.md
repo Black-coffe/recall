@@ -5,6 +5,150 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.48.0] — 2026-11-15
+
+### Added
+- The brief a pipe delivers to Telegram is kept: `pipe_runs.text` (migration v66) holds the exact text of every `ok` run, after both privacy layers. Blocked, failed and skipped runs keep no text. MCP `list_pipe_runs(include_text=True)` returns it; default responses and the automation API are unchanged.
+- `python -m app.services.commitments dedup --dry-run` takes `--stem N` (cut tokens to N letters) and `--samples N`, for measuring duplicate tasks. Defaults unchanged.
+
+### Fixed
+- The defect checks `check_brief_links.py` and `check_brief_decisions.py` crashed when the gate handed them `app/services/pipes.py`; they now check the cards module the pipe renders with.
+
+## [4.47.2] — 2026-11-13
+
+### Changed
+- Pictures in PDF/PPTX documents from a private Telegram chat (any positive chat id, or type `user`) or from a chat filed under a private direction (`RECALL_PRIVATE_CATEGORIES`, with its descendants) are described by the local model only, never by Claude, in live ingest and in the one-off pass. Open groups and channels keep Claude. A failed lookup keeps the pictures local. ADR-062 is rewritten with the real paths Telegram content takes to Claude.
+
+## [4.47.1] — 2026-11-13
+
+### Fixed
+- Spreadsheet previews sent to Claude for the table description (Telegram xlsx/csv since 4.47.0, and manual upload) are masked first: every value under a column whose header names a secret (password, token, secret, key, PIN in any form, plural, compound or ru/uk spelling, in any row), the value beside a secret label cell, then the shared secret mask. Only the copy sent to Claude is masked; the stored table text is unchanged.
+
+## [4.47.0] — 2026-11-12
+
+### Added
+- PDF and PPTX pictures, charts and tables reach the archive text. PPTX tables and chart data (categories and series) and PDF tables (PyMuPDF `find_tables`) become markdown in their slide or page block. Embedded pictures and drawing-heavy PDF pages get a vision description, appended as `[зображення: <title>]` + markdown: Claude Haiku 5.5 (`DOC_VISION_MODEL_CLAUDE`) by default, the local Ollama VL model when the record must not reach Claude (`mail_enrich = 0`, Drive, Claude-off folders) or there is no key. The local model is never called during a recording; such pictures stay pending.
+- Secrets are masked on the picture itself (screen_secrets boxes) before it is sent, and in the description and label. Pictures under `DOC_VISION_MIN_PX` (150) and pictures repeated on `DOC_VISION_REPEAT_PAGES` (3) slides/pages are skipped, at most `DOC_VISION_MAX_PER_DOC` (40) per document, one description per picture hash (`doc_picture_cache`, migration v65). `DOC_VISION_BACKEND` = auto/local/off.
+- Telegram documents get the same treatment as uploads, plus the Claude table description for xlsx/csv.
+- One-off pass over already ingested documents: `python -m app.services.doc_visuals_pass run --dry-run` (counts and estimated cost, writes nothing), then `run` with confirmation or `--yes`; refuses during a recording.
+- `tools/compare_video_vision.py`: Haiku 4.5 vs 5.5 on ~20 keyframes of real recordings; the video default stays unchanged.
+
+### Known
+- A large image-heavy PDF renders every qualifying page before the 40-picture cap (about +1.15 GB peak on 120 pages); fix planned next.
+
+## [4.46.0] — 2026-11-12
+
+### Added
+- MCP `search_archive` takes `queries` (up to 3 extra phrasings — other languages, synonyms — fused with `query` into one RRF ranking) and `exclude_chunk_ids` (chunks already seen are dropped before the per-meeting cap, so a follow-up round returns only new chunks and still fills `top_k`). `GET /api/memory/search` takes the same as repeated `alt=` and `exclude=1,2,3` (≤500 ids, otherwise 400). A call without them is unchanged.
+- The `recall` skill gains a "Search until sufficient" recipe adapted from RAGFlow's deep-research prompts: judge sufficiency by concrete signs, name what is missing, then at most 2 complementary rounds of 20k tokens each. Restart both Recall and Claude Code/Desktop after updating: the MCP server process is started by the Claude client.
+
+## [4.45.1] — 2026-11-12
+
+### Fixed
+- The cross-encoder reranker now caps its input at `RERANK_MAX_LENGTH` tokens (default 1024, `0` = the model's own limit). Without a cap one oversized chunk in the candidate pool padded the whole batch to 8192 tokens: the retrieval eval gate with `--rerank` filled the 24 GB GPU and stalled past 10 minutes; with the cap it finishes in ~2 minutes at a 17 GB peak. The live archive chat uses the same reranker.
+
+## [4.45.0] — 2026-11-12
+
+### Changed
+- Vector search keeps the current-epoch embedding matrix resident in the app process instead of decoding every chunk BLOB per query: on the live archive (48.6k chunks) a repeated vector search takes ~4 ms instead of ~450 ms; the first search after another process writes to the database takes ~165 ms (the record filter), the first after a start ~0.5 s. Rankings are unchanged. Costs hundreds of MB of resident RAM.
+- `RECALL_VECTOR_WARN_THRESHOLD` defaults to 250000 (was 50000); the ANN index (ROADMAP N18) now waits for measured p95 latency above 100 ms rather than a chunk count.
+
+## [4.44.2] — 2026-11-11
+
+### Fixed
+- A forced archive-wide backfill (`force` in `POST /api/memory/backfill`, MCP `enrich_backfill`) no longer sends Claude-off watched-folder, Drive, label-off mail or Telegram records to Claude: their card phase keeps the "no Claude" mark and Telegram's embed-only rule, their embedding is still rebuilt (`enrich_transcription(card_force=)`). A single-record enrich with `force` still runs Claude.
+- "Re-read document" masks secrets when the record came from a masking channel (Drive, a mail attachment, a watched folder with the Claude switch on), and re-reads a "no Claude" record embed-only; the approval dialog says so for such a record.
+
+## [4.44.1] — 2026-11-11
+
+### Fixed
+- An archive-wide enrichment backfill no longer sends Claude-off watched-folder records or Google Drive records to Claude: they carry the "no Claude" mark (`mail_enrich = 0`) on create, on update and in the trash; migration v64 marks existing ones. Turning a folder's switch on re-reads its files through the mask on the next pass (embed only) before the mark is cleared; turning it off marks them again.
+- In a watched folder with the Claude switch on, passwords and tokens are masked (the mail/Drive mask) before the text is stored and sent to Claude; `update_in_place` takes a `text_filter`.
+- A case-only rename (`t-renamed.csv` to `T-Renamed.CSV`) updates the record's name.
+- A linked copy whose record was re-read by hand gets its own record on the next pass.
+- The approval dialog's first line reads "If you did not ask for this right now, press «No»" for every gated action, and adding a watched folder is shown as undoable.
+
+## [4.44.0] — 2026-11-11
+
+### Added
+- Watched folders: a local folder inside `RECALL_IMPORT_ROOTS` is tracked continuously (subfolders included) and its documents land in the archive in the folder's direction, embedded for RAG. Settings → Watched folders; adding or removing a folder goes through the approval dialog. A periodic poll (`WATCH_POLL_MINUTES`, default 10) plus "sync now"; survives a restart.
+- A changed file updates its record in place (same id, re-parsed, re-embedded); Claude runs only when the folder's switch is on (off by default). A vanished file keeps its record, marked "original missing" until it returns; a rename or move inside the folder keeps the record (matched by file hash).
+- Edge cases: files still being written, temp/lock files, a size cap (`WATCH_MAX_MB`), a files-per-pass cap, an unavailable folder (nothing marked missing), online-only cloud files (skipped and counted, never downloaded), owner-deleted records not re-ingested, overlapping folders refused. Recall never writes, moves or deletes inside a watched folder. Guide: `docs/watched-folders.md`.
+- MCP: `list_watched_folders` (read) and gated `watched_folder` (add/remove); `get_transcript` carries a `watched_file` block (100 tools).
+
+### Changed
+- `document_ingest.update_in_place` is the one in-place document update; "Re-read document" calls it with unchanged behaviour.
+
+### Fixed
+- The `proxied-access-trusted-as-local` defect check reads `app/core/auth.py` when given `app.py`, so stories touching `app.py` can close.
+
+## [4.43.0] — 2026-11-09
+
+### Changed
+- A newly connected Google account starts with `INBOX` enabled (Claude enrichment off), so Gmail flows without a manual step; a reconnect never re-enables a label the owner turned off. The done-page hint says so.
+- `docs/google-workspace.md` records the published-app decision (ADR-060): Branding prerequisites, one reconnect for grants made in Testing, the `Advanced` → `Go to Recall connector (unsafe)` consent step, the two-secret limit per client.
+
+## [4.42.1] — 2026-11-09
+
+### Fixed
+- Google connect page: its own CSP allows `form-action https://accounts.google.com`; the app-wide `form-action 'self'` made the browser drop the 303 to Google's consent screen, so Connect never left Recall.
+
+## [4.42.0] — 2026-11-09
+
+### Added
+- Google account connect over read-only OAuth (`gmail.readonly`, `calendar.readonly`, `drive.readonly`, `openid email`) from the owner's own Google Cloud project: Settings → Google → Connect, client id and secret typed only on the one-time `/connect/` page, refresh token kept in the OS keyring.
+- Gmail over the API into the existing mail pipeline (same parsing, masking, enrich gating and watermark rules); labels start disabled.
+- The account's primary calendar (with attendees) into the same events table as iCal; a Google source replaces an iCal source with the same address, its events kept.
+- Recently changed Drive files (shared drives included) into document ingest, embed only, masked; off until enabled per account.
+- Gated soft disconnect (`google_disconnect`); re-authorisation flag on a revoked or expired grant. Guide: `docs/google-workspace.md`.
+
+## [4.41.0] — 2026-11-09
+
+### Added
+- New Home: a hero with the ask box and a "Today" day card — the day's calendar schedule, recordings, Telegram per-chat counts and mail, with ‹ › day arrows and source filters; recent records below.
+- `GET /api/home/day?date=` (day digest service); the calendar privacy filter is now shared by MCP `list_calendar_events` and the web view.
+- Dark theme for the whole SPA: dark token overrides, a no-flash theme resolver in `<head>`, a topbar toggle.
+- Entity type chips (/entities) show per-type counts; /speakers shows the total, and "You" can be selected for a merge (then it is the only keeper).
+
+### Changed
+- Service worker cache `recall-v101`.
+
+## [4.40.2] — 2026-11-02
+
+### Fixed
+- The retrieval eval gate (`python -m evals.gate`) loads `.env` before any app module, so it measures the live embedding epoch (`EMBED_VERSION` from `.env`) instead of the stale default; before, the vector branch returned no candidates and the gate measured keyword search alone.
+
+## [4.40.1] — 2026-11-02
+
+### Fixed
+- TXT, MD, DOCX and PDF export of a record without speaker labels is no longer empty: the export reads the record's `transcript_text` when the request carries no `text` (broken since the SPA rewrite).
+- In the polished view, TXT/MD/DOCX/PDF export the polished text; SRT and JSON keep the timed segments.
+- Cancelling the bookmark note dialog no longer creates a bookmark.
+
+## [4.40.0] — 2026-11-02
+
+### Added
+- `«Ещё N»` at the end of the task deck, in the Mini App and in the chat deck: one press adds the next batch from the queue (same rule as the morning deck, never a task already shown today); the counter continues (11/20). Nothing is added while a card is still pending; a double tap adds one batch.
+
+### Fixed
+- The `«Ещё N»` count only includes tasks a press can actually add: tasks whose source quote holds a private stop word no longer keep the button alive with nothing behind it. The hidden-card count no longer changes between opening the deck and pressing `«Ещё»`.
+
+### Changed
+- `CLAUDE.md` no longer carries a second Commands table (153 rows, 30 KB, 30 rows only there): the constitution's `VULYK:COMMANDS` block is the one table the cycle reads; every agent prefix is ~30 KB lighter (evolve 2026-11-02).
+- Removed `.claude/rules/example-api.md`, the bootstrap example whose `paths:` (`src/api/**`, `server/**`) match nothing in Recall, so it never loaded (evolve 2026-11-02).
+
+## [4.39.0] — 2026-11-02
+
+### Added
+- Telegram Mini App for tasks (`/tg/app`): one card per task with a quote from its source, category, source and date, due date; take / reject / postpone / skip with undo, swipe, a fixed daily deck of 10 with a «3/10» counter and an end summary. New proposals and overdue / stuck tasks share one deck; a task is shown at most once a day.
+- Requests from the Mini App are trusted only with a valid Telegram `initData` signature from the owner's account (`/api/tg/*` only); Recall stays on the tailnet.
+- The bot sends a short summary with an «Open» button; without a working HTTPS address the same cards come inside the chat, one message edited in place, plus one line saying what to set up. The Monday digest keeps count lines only.
+- Settings → «Telegram cards»: a three-step setup (bot, Tailscale address, test delivery) with address detection, chat discovery from `/start`, a one-time bot-token page, and `docs/telegram-setup.md`, a guide for non-programmers.
+- Defect check `scripts/check_brief_decisions.py` for decisions delivered as a text wall.
+
+### Fixed
+- Tests no longer inherit the owner's `ANTHROPIC_API_KEY` from `.env`: a suite run made live Claude calls and left extra entity links.
+
 ## [4.38.0] — 2026-10-28
 
 ### Added

@@ -1,6 +1,6 @@
 # services — calendar (ICS sync + recording binding, k6-calendar-ics 4.34.0, full-sync CLI 4.34.1)
 
-last-verified: 2026-10-28 (4.37.0, schema v60: meeting_brief); 2026-10-27 (4.34.1)
+last-verified: 2026-11-09 (4.42.0 google source kind; 4.41.0: day_digest, privacy.filter_day); 2026-10-28 (4.37.0, schema v60: meeting_brief); 2026-10-27 (4.34.1)
 
 Part of `app/services/*`; hub — [services.md](services.md). In-process daemon thread like `MailPoller` (`services-mail.md`).
 User doc: `docs/calendar.md`. Read-only toward the calendar; the secret ICS address is typed only on `/connect/calendar/<token>`.
@@ -9,6 +9,7 @@ User doc: `docs/calendar.md`. Read-only toward the calendar; the secret ICS addr
 - `KEYRING_SERVICE="Recall Calendar"`, keyring user = `normalize_label(label)` (whitespace-collapsed, <=60 chars, case kept: «Google» and
   «google» are two sources). DB keeps label, host, last sync, counters; never the address. `CalendarError.code` (message never holds the URL):
   `CALENDAR_BAD_URL|HOST_NOT_ALLOWED|FETCH_FAILED|PARSE_FAILED`.
+- 4.42.0: `calendar_sources.kind` `ics|google` (`GOOGLE="google"`), `account_id` (v62). A google source has no keyring entry (label = the account address, `configured` = `google_auth.has_token`); `connect_google_source(db, account_id, address)`, `disable_google_source(db, account_id)` (soft: events and bindings stay), sync reads `google_calendar.fetch_occurrences` and may raise `GoogleError`; connecting a Google source whose label equals an existing ICS source renames that one to `<label> (iCal[ n])`, moves its keyring entry and disables it (`calendar_ics.py:341-365`).
 - `validate_url` -> host: https (or `webcal://`) and host in `ALLOWED_HOSTS` (calendar.google.com, outlook.office365.com, outlook.office.com,
   outlook.live.com). `fetch_feed`: `_AllowlistRedirect` (a redirect to a non-allowed host raises), 30 s, `MAX_FEED_BYTES`=20 MB.
 - `parse_occurrences(data, start, end)`: `recurring_ical_events` expansion (`skip_bad_series`); occurrence key = RECURRENCE-ID else DTSTART;
@@ -54,6 +55,13 @@ User doc: `docs/calendar.md`. Read-only toward the calendar; the secret ICS addr
 - `MeetingBriefTicker(db, deliver, tick_sec=60, lead_minutes=None, now_fn=)`: `run_once` -> `{sent, failed, skipped}`; events starting within `MEETING_BRIEF_LEAD_MINUTES` (15, clamp 1..180), not all-day/cancelled. Marker `meeting_brief_sent(event_id, start_utc)` PK;
   `sent|skipped` close it (`skipped` + `last_error` `private` | `no_people`), `failed` is retried each tick until start. Started in `app.py:1399` `_maybe_start_meeting_brief` (only under `__main__`, needs `MEETING_BRIEF_ENABLED` + `tg_bot.is_configured()`), `app.extensions['meeting_brief_ticker']`, logs "Meeting brief ticker started".
 - HTTP: `GET /api/meeting-brief?event_id=|person=` (`automation.py:226`, after `filter_brief`; `PrivacyError` -> 503 `UNAVAILABLE`); MCP `get_meeting_brief` proxies it (`root-processes.md`).
+
+## day_digest.py (4.41.0, home-today-dark; no migration) + shared filter in `privacy.py`
+- `build_day(db_path, day, now=None)` -> the body of `GET /api/home/day` (`blueprints.md` § home.py): `{date, now, window, calendar{configured,hidden}, timeline[], telegram{configured,messages,chats,hidden,top[],more}, mail{configured,count,hidden,items[],more}}`.
+  Timeline = non-cancelled calendar events (`calendar_ics.events_between`; all-day rows carry dates, timed ones local ISO) + recordings that start in the local day (start = library `audio_downloads.created_at` - duration, else `transcriptions.created_at`); all-day first, then by start. A recording whose `calendar_event_id` is an event of the day folds into that row (`transcription_id` = lowest id), not listed twice.
+  Telegram = day's `source_type='telegram'` rows grouped by chat, busiest first; mail = `source_type='email'` by `meeting_date`, oldest first, `at` = ingest time. Privacy runs BEFORE the cut to `TG_TOP=6` / `MAIL_TOP=8`; `more` = kept - shown.
+  A missing table gives an empty section with `configured:false` (`_section`/`_has_row`); `PrivacyError` propagates.
+- `privacy.filter_day(digest, db_path=)` (:214) = the MCP rules on a whole digest: `filter_events` (private direction of the bound record or stop word; also what MCP `list_calendar_events` uses, `mcp_server.py:1985`), `filter_records` (recordings, mail: `title`+`sender`), `filter_chats`; recounts `hidden`/totals; drops `category_id`/`username` of chat rows; calls `stop_words()` first so an unreadable list withholds even an empty day.
 
 ## Gotchas
 - `meeting_entities.source` values now: NULL (Claude), `thread_match`, `thread_morph`, `calendar`, `owner` (4.36.0) (`services-entities.md`).

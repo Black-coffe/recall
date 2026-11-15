@@ -953,3 +953,41 @@ def test_extract_meeting_card_empty_vocabulary_still_asks_for_tags(monkeypatch):
 
     system_text = captured["kwargs"]["system"][0]["text"]
     assert '"tags"' in system_text
+
+
+# ============================================================
+# no-claude-force-reparse-01: a forced backfill keeps the "no Claude" mark and Telegram
+# ============================================================
+
+def test_forced_backfill_calls_claude_only_for_unmarked_records(db_path, monkeypatch):
+    plain = _insert_transcription(db_path, transcript_text="Plain meeting notes about the budget.")
+    marked = _insert_transcription(db_path, source_type="document", mail_enrich=0,
+                                   transcript_text="Claude-off folder note with a password.")
+    chat = _insert_transcription(db_path, source_type="telegram", transcript_text="Ок, дякую")
+    sent, embedded = [], []
+    monkeypatch.setattr(enrichment.text_polishing, "is_available", lambda: True)
+    monkeypatch.setattr(enrichment.text_polishing, "extract_meeting_card",
+                        lambda body, *a, **k: sent.append(body) or _sample_card())
+    monkeypatch.setattr(enrichment.embeddings, "is_available", lambda: True)
+    monkeypatch.setattr(enrichment.embeddings, "chunk_and_embed_transcription",
+                        lambda d, tid, force=False: embedded.append((tid, force)) or {"status": "embedded"})
+
+    enrichment.backfill(db_path, force=True)
+
+    assert sent == ["Plain meeting notes about the budget."], \
+        f"no-claude-01: forced backfill sent a marked or Telegram record to Claude: {sent}"
+    assert sorted(embedded) == sorted([(plain, True), (marked, True), (chat, True)])
+
+
+def test_manual_forced_enrich_of_a_marked_record_still_calls_claude(db_path, monkeypatch):
+    marked = _insert_transcription(db_path, source_type="document", mail_enrich=0,
+                                   transcript_text="Drive note the owner enriches by hand.")
+    sent = []
+    monkeypatch.setattr(enrichment.text_polishing, "is_available", lambda: True)
+    monkeypatch.setattr(enrichment.text_polishing, "extract_meeting_card",
+                        lambda body, *a, **k: sent.append(body) or _sample_card())
+    monkeypatch.setattr(enrichment.embeddings, "is_available", lambda: False)
+
+    enrichment.enrich_transcription(db_path, marked, force=True)
+
+    assert sent == ["Drive note the owner enriches by hand."]

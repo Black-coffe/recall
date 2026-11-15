@@ -14,7 +14,7 @@ from app.core import settings as _settings
 from app.core.i18n import tr
 from app.db.connection import get_db_connection
 from app.services import mail_accounts as ma
-from app.services import connect_links, mail_imap, privacy
+from app.services import connect_links, google_auth, google_gmail, mail_imap, privacy
 from app.services.secret_shape import looks_like_secret
 
 logger = logging.getLogger(__name__)
@@ -88,9 +88,44 @@ def _trigger(account_id=None, months=None, first_months_cap=None) -> None:
         logger.warning("Mail poller trigger failed", exc_info=True)
 
 
+_GOOGLE_ERRORS = {
+    'GOOGLE_REAUTH_REQUIRED': (409, 'mail.err.googleReauth'),
+    'GOOGLE_NOT_CONFIGURED': (409, 'mail.err.googleNotConfigured'),
+    'GOOGLE_AUTH_FAILED': (409, 'mail.err.googleReauth'),
+    'GOOGLE_ACCESS_DENIED': (403, 'mail.err.googleReauth'),
+    'GOOGLE_API_FAILED': (502, 'mail.err.googleApi'),
+    'GOOGLE_RATE_LIMITED': (429, 'mail.err.googleRateLimited'),
+}
+
+
+def _google_error(exc: google_auth.GoogleError):
+    status, key = _GOOGLE_ERRORS.get(exc.code, (502, 'mail.err.googleApi'))
+    logger.warning("Gmail API call failed: %s", exc.code)
+    return _err(exc.code, key, status)
+
+
 def _list_remote_folders(address: str, password: str) -> list[dict]:
     with mail_imap.connect(address, password) as client:
         return client.list_folders()
+
+
+def _refresh_labels(account: dict):
+    """Re-read the remote folder list into mail_labels; an error response, or None on success."""
+    if account.get('auth_kind') == 'google':
+        try:
+            folders = google_gmail.list_labels(account['address'])
+        except google_auth.GoogleError as exc:
+            return _google_error(exc)
+    else:
+        password = ma.get_password(account['address'])
+        if not password:
+            return _err('NO_PASSWORD', 'mail.err.noPassword', 409)
+        try:
+            folders = _list_remote_folders(account['address'], password)
+        except mail_imap.MailError as exc:
+            return _mail_error(exc)
+    ma.upsert_folders(_db(), account['id'], folders)
+    return None
 
 
 @mail_bp.route('/api/mail/accounts', methods=['GET'])
@@ -124,6 +159,12 @@ def mail_accounts_add():
 @mail_bp.route('/api/mail/accounts/<int:account_id>', methods=['DELETE'])
 def mail_accounts_delete(account_id: int):
     """Hard delete (labels and cursors too). Gated as ``mailbox_delete``; MCP has no tool for it."""
+    account = _account(account_id)
+    if account is not None and account.get('auth_kind') == 'google':
+        # One disconnect path for a Google account: the gated settings route.
+        route = f'/api/settings/google/{account_id}'
+        return jsonify({'success': False, 'error': tr('mail.err.googleDeleteGated', route=route),
+                        'error_code': 'USE_GATED_ROUTE', 'route': route}), 400
     if not ma.delete_account(_db(), account_id):
         return _err('NOT_FOUND', 'mail.err.accountNotFound', 404)
     return jsonify({'success': True})
@@ -145,14 +186,9 @@ def mail_labels_list(account_id: int):
     if account is None:
         return _err('NOT_FOUND', 'mail.err.accountNotFound', 404)
     if request.args.get('refresh') == '1':
-        password = ma.get_password(account['address'])
-        if not password:
-            return _err('NO_PASSWORD', 'mail.err.noPassword', 409)
-        try:
-            folders = _list_remote_folders(account['address'], password)
-        except mail_imap.MailError as exc:
-            return _mail_error(exc)
-        ma.upsert_folders(_db(), account_id, folders)
+        failed = _refresh_labels(account)
+        if failed is not None:
+            return failed
     return jsonify({'success': True, 'labels': ma.list_labels(_db(), account_id)})
 
 
@@ -161,14 +197,9 @@ def mail_labels_refresh(account_id: int):
     account = _account(account_id)
     if account is None:
         return _err('NOT_FOUND', 'mail.err.accountNotFound', 404)
-    password = ma.get_password(account['address'])
-    if not password:
-        return _err('NO_PASSWORD', 'mail.err.noPassword', 409)
-    try:
-        folders = _list_remote_folders(account['address'], password)
-    except mail_imap.MailError as exc:
-        return _mail_error(exc)
-    ma.upsert_folders(_db(), account_id, folders)
+    failed = _refresh_labels(account)
+    if failed is not None:
+        return failed
     return jsonify({'success': True, 'labels': ma.list_labels(_db(), account_id)})
 
 

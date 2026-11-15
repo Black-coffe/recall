@@ -46,3 +46,33 @@ def save_anthropic_key(key: str) -> dict:
     text_polishing._client = None
     logger.info("ANTHROPIC_API_KEY updated (length=%d, the key is not logged)", len(key))
     return {'configured': True}
+
+
+_BOT_TOKEN_RE = re.compile(r'^\d{5,}:[A-Za-z0-9_\-]{20,100}$')
+
+
+def bot_token_configured() -> bool:
+    return bool((os.environ.get('TELEGRAM_BOT_TOKEN') or '').strip())
+
+
+def bot_token_shape_ok(token: str) -> bool:
+    return bool(_BOT_TOKEN_RE.match((token or '').strip()))
+
+
+def save_bot_token(token: str) -> dict:
+    """Write TELEGRAM_BOT_TOKEN to .env (shape only; the caller checks it with getMe first).
+
+    Raises ``ValueError(<i18n error key>)``. The token is never logged."""
+    token = (token or '').strip()
+    if not token:
+        raise ValueError(ERR_EMPTY)
+    if not _BOT_TOKEN_RE.match(token):
+        raise ValueError('connect.err.rejected')
+    try:
+        from app.core import env_file
+        env_file.set_env_var('TELEGRAM_BOT_TOKEN', token, path=Path(current_app.root_path) / '.env')
+    except Exception as e:
+        logger.error("Failed to save TELEGRAM_BOT_TOKEN to .env: %s", type(e).__name__)
+        raise ValueError(ERR_ENV_WRITE) from None
+    logger.info("TELEGRAM_BOT_TOKEN updated (the token is not logged)")
+    return {'configured': True}

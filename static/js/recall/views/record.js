@@ -329,7 +329,7 @@
         if (!_cpAvail || !_cpAvail.enabled) return '';   // the feature is disabled on the backend
         const status = _cpAvail.local_llm_available
             ? `<span class="rc-mono" style="color:var(--rc-ok)"><i class="fa-solid fa-circle-check"></i> ${R.t('capture.rec.cp.localReady')}</span>`
-            : `<span class="rc-mono" style="color:var(--rc-warn,#fb8c00)" title="${U.esc(_cpAvail.local_llm_reason || '')}"><i class="fa-solid fa-circle-exclamation"></i> ${R.t('capture.rec.cp.ollamaNotReady')}</span>`;
+            : `<span class="rc-mono" style="color:var(--rc-warn)" title="${U.esc(_cpAvail.local_llm_reason || '')}"><i class="fa-solid fa-circle-exclamation"></i> ${R.t('capture.rec.cp.ollamaNotReady')}</span>`;
         // T5.2 (REMEDIATION_PLAN Wave 3): mode/importance/budget — power-user
         // settings, hidden behind a nested "Розширені" — a new user who
         // expands "Ко-пілот наживо" at the start of the first call sees only

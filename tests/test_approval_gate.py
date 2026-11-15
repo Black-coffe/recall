@@ -343,6 +343,49 @@ def _case_calendar(conn, env):
                 count=2, undo=False, present=lambda c: _alive(c, "calendar_sources", "id", sid))
 
 
+def _case_google(conn, env):
+    aid = conn.execute("INSERT INTO mail_accounts (address, auth_kind, drive_enabled) "
+                       "VALUES ('someone@example.org', 'google', 1)").lastrowid
+    conn.execute("INSERT INTO mail_labels (account_id, folder, display_name, enabled) "
+                 "VALUES (?, 'INBOX', 'Вхідні', 1)", (aid,))
+    conn.execute("INSERT INTO mail_labels (account_id, folder, display_name, enabled) "
+                 "VALUES (?, 'Label_1', 'Архів', 0)", (aid,))
+    conn.commit()
+    return dict(method="delete", path=f"/api/settings/google/{aid}", json=None, name="someone@example.org",
+                count=1, undo=False,
+                present=lambda c: _alive(c, "mail_accounts", "id", aid, "AND drive_enabled = 1"))
+
+
+def _case_watch_add(conn, env):
+    root = Path(env["root"]) / "дозволені для стеження"
+    folder = root / "звіти фонду"
+    folder.mkdir(parents=True)
+    env["monkeypatch"].setenv("RECALL_IMPORT_ROOTS", str(root))
+    import os
+    real = os.path.realpath(folder)
+    return dict(method="post", path="/api/settings/watch-folders", json={"path": str(folder)},
+                name=approval_summaries._cut(real, 60), count=0, undo=True, status=201,  # remove undoes it
+                present=lambda c: c.execute("SELECT COUNT(*) FROM watched_folders").fetchone()[0] == 0)
+
+
+def _case_watch_remove(conn, env):
+    root = Path(env["root"]) / "стеження"
+    folder = root / "договори"
+    folder.mkdir(parents=True)
+    import os
+    fid = conn.execute("INSERT INTO watched_folders (path, path_key, created_at, created_by) "
+                       "VALUES (?, ?, '2026-11-01', 'ui')",
+                       (str(folder), os.path.normcase(str(folder)))).lastrowid
+    tid = conn.execute("INSERT INTO transcriptions (source_type, source_name, transcript_text) "
+                       "VALUES ('document', 'договір.md', 'текст')").lastrowid
+    conn.execute("INSERT INTO watched_files (folder_id, rel_path, rel_key, status, transcription_id, "
+                 "first_seen_at) VALUES (?, 'договір.md', 'договір.md', 'synced', ?, '2026-11-01')", (fid, tid))
+    conn.commit()
+    return dict(method="delete", path=f"/api/settings/watch-folders/{fid}", json=None,
+                name=approval_summaries._cut(str(folder), 60), count=1, undo=False,
+                present=lambda c: _alive(c, "watched_folders", "id", fid))
+
+
 CASES = {
     "transcription.delete_transcription": ("transcript_delete", _case_history),
     "transcription.bulk_delete_transcriptions": ("transcript_bulk_delete", _case_bulk),
@@ -365,6 +408,10 @@ CASES = {
     "documents.reparse_job": ("document_reparse", _case_reparse_job),
     "telegram.tg_enable_chat": ("telegram_enable_chat", _case_enable_chat),
     "settings_api.disconnect_calendar": ("calendar_disconnect", _case_calendar),
+    "settings_api.disconnect_google": ("google_disconnect", _case_google),
+    # watched-folders-04
+    "settings_api.add_watch_folder": ("watched_folder_add", _case_watch_add),
+    "settings_api.remove_watch_folder": ("watched_folder_remove", _case_watch_remove),
 }
 
 

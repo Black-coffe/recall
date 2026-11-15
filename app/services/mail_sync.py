@@ -12,13 +12,14 @@ import re
 import sqlite3
 import threading
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Optional
 
 from app import state
 from app.core import settings
 from app.db.connection import get_db_connection
-from app.services import document_ingest, mail_accounts, mail_imap, mail_parse
+from app.services import (document_ingest, google_auth, google_gmail, mail_accounts, mail_imap,
+                          mail_parse)
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +281,123 @@ def _sync_label(db_path: str, imap, account_id: int, label: dict, months: Option
     return new
 
 
+# ============================================================
+# Google (Gmail API) branch
+# ============================================================
+
+_DAY_MS = 86_400_000
+# Account-level Google failures: the account stops here, not label by label.
+_GOOGLE_ACCOUNT_CODES = {"GOOGLE_REAUTH_REQUIRED", "GOOGLE_NOT_CONFIGURED", "GOOGLE_AUTH_FAILED"}
+
+
+def _epoch(d: date) -> int:
+    return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
+
+
+def _google_fetch_store(db_path: str, address: str, account_id: int, label: dict,
+                        after_epoch: int, before_epoch: Optional[int] = None) -> tuple:
+    """List and store one date window. Returns (new, newest stored internalDate or None,
+    Google code of a failed message or None). Listing errors propagate."""
+    new, newest, failed = 0, None, None
+    ids = list(google_gmail.list_message_ids(address, label["folder"], after_epoch=after_epoch,
+                                             before_epoch=before_epoch))
+    for mid in ids:
+        try:
+            raw, internal = google_gmail.fetch_raw(address, mid)
+            if _store_email(db_path, account_id, label, raw):
+                new += 1
+            newest = internal if newest is None else max(newest, internal)
+        except google_auth.GoogleError as exc:
+            if exc.code in _GOOGLE_ACCOUNT_CODES:
+                raise
+            logger.warning("[mail] gmail message in label %s not stored, retried next poll: %s",
+                           label["id"], exc.code)
+            failed = exc.code
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[mail] gmail message in label %s not stored, retried next poll: %s",
+                           label["id"], type(e).__name__)
+            failed = failed or "GOOGLE_API_FAILED"
+    return new, newest, failed
+
+
+def _sync_google_label(db_path: str, address: str, account_id: int, label: dict,
+                       months: Optional[int], today: date,
+                       first_months_cap: Optional[int] = None) -> int:
+    """The date-window twin of ``_sync_label``. ``cursor_ms`` = newest stored internalDate; a
+    failed message's date is unknown, so any failure leaves the cursor where the query started
+    and the next poll lists the failed id again."""
+    synced_since = label.get("synced_since")
+    cursor = label.get("cursor_ms")
+    first = not synced_since or cursor is None
+    fields: dict = {}
+    new, error = 0, None
+
+    if first:
+        n = months if months is not None else settings.env_int("MAIL_BACKFILL_MONTHS")
+        if first_months_cap is not None:
+            n = min(n, first_months_cap)
+        since = _months_ago(today, n)
+        got, newest, error = _google_fetch_store(db_path, address, account_id, label, _epoch(since))
+        new += got
+        start = _epoch(since) * 1000
+        fields.update(synced_since=since.isoformat(),
+                      cursor_ms=start if error or newest is None else max(start, newest))
+    elif months is None:
+        got, newest, error = _google_fetch_store(db_path, address, account_id, label,
+                                                 (int(cursor) - _DAY_MS) // 1000)
+        new += got
+        if not error and newest is not None:
+            fields["cursor_ms"] = max(int(cursor), newest)
+
+    if months is not None and not first:
+        current = date.fromisoformat(synced_since)
+        since = _months_ago(today, months)
+        if since < current:
+            got, _, gap_error = _google_fetch_store(db_path, address, account_id, label,
+                                                    _epoch(since), _epoch(current))
+            new += got
+            error = error or gap_error
+            if gap_error is None:
+                fields["synced_since"] = since.isoformat()
+
+    fields.update(last_sync_at=datetime.now().isoformat(timespec="seconds"), last_error_code=error)
+    mail_accounts.record_label_sync(db_path, label["id"], **fields)
+    return new
+
+
+def _account_error(db_path: str, account_id: int) -> Optional[str]:
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT last_error_code FROM mail_accounts WHERE id = ?",
+                           (account_id,)).fetchone()
+    return row["last_error_code"] if row else None
+
+
+def _sync_google_account(db_path: str, account_id: int, labels: list, months: Optional[int],
+                         today: date, first_months_cap: Optional[int], result: dict) -> dict:
+    # Skipped until a reconnect (mail_accounts.add_google_account) clears the code.
+    if _account_error(db_path, account_id) == "GOOGLE_REAUTH_REQUIRED":
+        return result
+    address = labels[0]["address"]
+    for label in labels:
+        try:
+            result["new"] += _sync_google_label(db_path, address, account_id, label, months, today,
+                                                first_months_cap)
+            result["labels"] += 1
+        except google_auth.GoogleError as exc:
+            logger.warning("[mail] gmail label %s failed: %s", label["id"], exc.code)
+            result["errors"] += 1
+            if exc.code in _GOOGLE_ACCOUNT_CODES:
+                mail_accounts.record_account_poll(db_path, account_id, error_code=exc.code)
+                return result
+            mail_accounts.record_label_sync(db_path, label["id"], last_error_code=exc.code)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[mail] gmail label %s failed: %s", label["id"], type(exc).__name__)
+            mail_accounts.record_label_sync(db_path, label["id"], last_error_code="GOOGLE_API_FAILED")
+            result["errors"] += 1
+    mail_accounts.record_account_poll(db_path, account_id, error_code=None)
+    return result
+
+
 def sync_account(db_path: str, account_id: int, months: Optional[int] = None,
                  today: Optional[date] = None, first_months_cap: Optional[int] = None) -> dict:
     """Sync every enabled label of one account. Failures become ``last_error_code``."""
@@ -288,6 +406,9 @@ def sync_account(db_path: str, account_id: int, months: Optional[int] = None,
     result = {"account_id": account_id, "new": 0, "labels": 0, "errors": 0}
     if not labels:
         return result
+    if labels[0].get("auth_kind") == "google":
+        return _sync_google_account(db_path, account_id, labels, months, today, first_months_cap,
+                                    result)
     address = labels[0]["address"]
     password = mail_accounts.get_password(address)
     if not password:

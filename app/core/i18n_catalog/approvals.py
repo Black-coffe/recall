@@ -3,15 +3,15 @@ MESSAGES: dict = {
     # who asks: always the first line of the dialog
     "approvals.who.ui": {
         "uk": "Запит зі сторінки Recall (токен інтерфейсу). "
-              "Якщо ви зараз нічого не видаляли — натисніть «Ні».",
+              "Якщо ви зараз про це не просили — натисніть «Ні».",
         "en": "Request from a Recall page (interface token). "
-              "If you are not deleting anything right now, press «No».",
+              "If you did not ask for this right now, press «No».",
     },
     "approvals.who.unknown": {
         "uk": "⚠ НЕ з інтерфейсу Recall: MCP, скрипт або програма. "
-              "Якщо ви зараз нічого не видаляли — натисніть «Ні».",
+              "Якщо ви зараз про це не просили — натисніть «Ні».",
         "en": "⚠ NOT from the Recall interface: MCP, a script or a program. "
-              "If you are not deleting anything right now, press «No».",
+              "If you did not ask for this right now, press «No».",
     },
     "approvals.who.claims": {
         "uk": "Заявляє про себе (не перевірено): «{actor}» / «{tool}».",
@@ -179,6 +179,12 @@ MESSAGES: dict = {
         "en": "The record's text is replaced by the new parse and the record is enriched again "
               "(paid when a Claude key is set).",
     },
+    "approvals.impact.document_reparse_no_claude": {
+        "uk": "Текст запису буде замінено новим розбором і пошук оновиться. Запис позначено "
+              "«без Claude»: Claude не викликається.",
+        "en": "The record's text is replaced by the new parse and search is rebuilt. The record "
+              "carries the no-Claude mark: Claude is not called.",
+    },
     "approvals.impact.video_describe_claude": {
         "uk": "Кадри відео покинуть компʼютер і підуть в Anthropic (Claude) на опис; це платно.",
         "en": "The video frames leave this computer for Anthropic (Claude) to be described; this is paid.",
@@ -276,3 +282,45 @@ MESSAGES: dict = {
     "approvals.extra.started_by_owner": {"uk": "Запустив: власник.", "en": "Started by: owner."},
     "approvals.extra.started_by_agent": {"uk": "Запустив: агент.", "en": "Started by: agent."},
 }
+# google-workspace-connect-06
+MESSAGES.update({
+    "approvals.action.google_disconnect": {
+        "uk": "Відключити акаунт Google (відкликати доступ, вимкнути пошту, календар і Диск).",
+        "en": "Disconnect a Google account (revoke access, turn off mail, calendar and Drive).",
+    },
+    "approvals.kind.google_account": {"uk": "Акаунт Google", "en": "Google account"},
+    "approvals.impact.google_disconnect": {
+        "uk": "Увімкнених ярликів буде вимкнено: {count}. Архів, події і документи лишаться; "
+              "після повторного підключення ярлики і Диск треба ввімкнути вручну.",
+        "en": "Enabled labels to disable: {count}. The archive, events and documents stay; "
+              "after a reconnect the labels and Drive must be enabled by hand.",
+    },
+})
+# watched-folders-04
+MESSAGES.update({
+    "approvals.action.watched_folder_add": {
+        "uk": "Відстежувати локальну папку і додавати її файли в архів.",
+        "en": "Watch a local folder and add its files to the archive.",
+    },
+    "approvals.action.watched_folder_remove": {
+        "uk": "Припинити відстеження локальної папки.",
+        "en": "Stop watching a local folder.",
+    },
+    "approvals.kind.watched_folder": {"uk": "Відстежувана папка", "en": "Watched folder"},
+    "approvals.impact.watched_folder_add": {
+        "uk": "Разом із підпапками; папку перечитуватиме постійно, нові й змінені файли підуть в архів.",
+        "en": "Subfolders included; the folder is read continuously, new and changed files go into the archive.",
+    },
+    "approvals.impact.watched_folder_remove": {
+        "uk": "Записів лишиться в архіві: {count}. Файли на диску не зачіпаються.",
+        "en": "Records that stay in the archive: {count}. Files on disk are not touched.",
+    },
+    "approvals.extra.watch_claude_off": {
+        "uk": "Claude: вимкнено (лише пошук, без платного розбору).",
+        "en": "Claude: off (search only, no paid enrichment).",
+    },
+    "approvals.extra.watch_claude_on": {
+        "uk": "Claude: увімкнено, кожен новий і змінений файл піде на платний розбір Claude.",
+        "en": "Claude: on, every new and changed file goes to paid Claude enrichment.",
+    },
+})

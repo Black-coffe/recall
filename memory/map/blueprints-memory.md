@@ -1,71 +1,42 @@
 # blueprints-memory — memory / research / telegram (`app/blueprints/`)
 
-Part of the HTTP layer; overview — `blueprints.md`, media — `blueprints-media.md`. No `url_prefix`. Logic — `services.md`.
+Part of the HTTP layer; overview — `blueprints.md` (also holds `miniapp.py` and the 4.39.0 `/api/tg/*` Mini App routes — NOT here), media — `blueprints-media.md`. No `url_prefix`. Logic — `services.md`.
+Blueprint vars: `memory_bp`, `research_bp`, `telegram_bp` (endpoint names `memory.*`, `research.*`, `telegram.*`).
 
-last-verified: 2026-10-15 (english-i18n 4.16.0: errors/statuses — `tr()` with keys `knowledge.*`/`telegram.*`; SSE
-`/ask/stream` and `/research/summary` go through `localize_sse` (`memory.py:858`, `research.py:141`), see `blueprints.md`
-§ i18n; line numbers below are from before 4.16.0, check against the code)
+last-verified: 2026-11-12 (4.46.0: search `alt`/`exclude`); 2026-11-09 (entities list `type_counts`/`type_counts_all`, commit e6006c24 area); 2026-11-02 (every route decorator + def line in memory.py/research.py/telegram.py re-listed; `approval_gate.py` `_D_ROUTES` / `_CONDITIONAL_D_ROUTES` / `_D_EXEMPT` re-read; action-items `legacy`/`mark_shown` spots confirmed. Not re-read: handler bodies of chat routes, ingest, coverage, entities. Line numbers are `def` lines; they drift, grep before relying)
 
-Gated (4.22.0, `approval_gate._D_ROUTES`, runs before the view): `memory.delete_category`, `merge_category`, `delete_tag_route`,
-`merge_tags_route`, `start_backfill` (enrichment backfill), `telegram.tg_backfill`, `telegram.tg_enable_chat` (4.31.0). `telegram.tg_deleted` (listener stream) is exempt. See `services-infra.md`.
+## Approval gate (4.22.0+, `app/core/approval_gate.py`, runs before the view, non-`ui` callers get a dialog)
+- `_D_ROUTES` (always gated): `memory.delete_category`, `merge_category`, `delete_tag_route`, `merge_tags_route`, `start_backfill` (enrich_backfill), `telegram.tg_backfill`, `telegram.tg_enable_chat` (4.31.0).
+- `_CONDITIONAL_D_ROUTES` (non-`ui` only, predicate): `telegram.tg_repair` -> action `telegram_backfill` unless body `dry_run` is truthy; a body that is not a JSON object raises, which gates the request.
+- `_D_EXEMPT`: `telegram.tg_deleted` (listener stream, X-Telegram-Token), `memory.backfill_status` (read-only). A new destructive route must be added by hand; `tests/test_endpoints_smoke.py` fails otherwise. See `services-infra.md`.
 
-**Chat routes (4.31.0, telegram.py, logic in `services-telegram.md` § telegram_chats.py):** `GET /api/telegram/chats[?category_id=]` (:672, via `telegram_chats.get_chats`),
-`PATCH /chats/<id>/category` (:731, body must contain `category_id`, int or null), `POST /chats/<id>/disable` (:747, `recovery:"telegram_enable_chat"`),
-`POST /chats/<id>/enable` (:760, gated; creates from the listener's `/dialogs` when unknown), `PUT /chats/<id>/tags` (:830). `<id>` is `int(signed=True)`. `_change_source()` -> journal
-source `ui` for the UI token else `mcp`. `_chat_change` maps `NotMonitored` 404 `NOT_MONITORED`, `PrivateCategoryChange` 403 `PRIVATE_CATEGORY_CHANGE`, `ListenerOffline` 503
-`LISTENER_OFFLINE`, `PrivacyError` 503 `PRIVACY_CHECK_FAILED`, `ValueError` 400 `INVALID_ARGUMENT`. For a non-`ui` caller `GET /chats` and `GET /dialogs` pass `privacy.filter_chats`
-(stop word in title/username, private direction -> row dropped; failure -> 503 refuse all); `/dialogs` for an agent returns only `{chat_id,title,type,monitored}`. Texts `telegram.err.*`
-(`i18n_catalog/telegram.py`). Older `POST /chats` (upsert) and `POST /chats/toggle` (SPA) change chats WITHOUT a journal row.
+## memory.py (~1440) — `/api/memory/*` (graph, RAG, categories, tags, tasks)
+Depends on: enrichment, retrieval, rag, embeddings, categories, commitments. Helpers: `_is_ui` :45, `_err` :50, `_parse_axes` :99, `_check_project` :116, `_parse_explain` :170, `_parse_channel` :180, `_cat_error` :207.
+- Categories: `GET /categories` (:241, `list_tree`, node carries `path`), `POST` (:312), `PATCH` (:343) / `DELETE` (:390) `/<cid>`, `POST /<cid>/merge` (:408). `PATCH /transcriptions/<tid>/category` (:434), `GET .../suggest-category` (:457, k-NN), `POST /transcriptions/bulk-category` (:470), `POST .../<tid>/enrich` (:707).
+- Rules (4.6.0, ADR-023): 409 `duplicate` (among siblings, `conflict{id,path}`), 409 `has_projects` (delete/merge of a direction), `bad_name` on `→`; PATCH with new `parent_id`/`name` re-embeds the subtree; response carries `reembed{mode,count,stale}`.
+- Tags: `GET/POST /tags` (:557/564), `PATCH/DELETE /tags/<id>` (:586/613), `POST /tags/merge` (:625), `PUT /<tid>/tags` (:643, `{add,remove}`), `POST /<tid>/tags/suggestions` (:677, `{accept,dismiss}` only from `suggested_tags_json`, else 400).
+- `POST /backfill` (:729) + `GET /backfill/status` (:791, SSE channel "backfill"), `POST /import` (:797).
+- Search/RAG: `GET /search` (:820, hybrid; 4.46.0: repeated `alt` via `_parse_variants` :124 = <=3 phrasings, each cut to 500 chars, blanks dropped; `exclude=1,2,3` via `_parse_exclude` :130 = <=500 ints, else 400 `knowledge.memory.err.bad_exclude`; both go to `retrieval.search`), `POST /ask` (:842), `POST /ask/stream` (:896, SSE via `localize_sse` :935), `POST /ask/<ask_id>/rate` (:950, `{rating:1|-1,note?}` -> `rag.rate_ask`).
+  `ask*` take `channel` (`ui` default | `mcp`), every success logged (`rag._log_ask`); `search`/`ask*` take `explain` (`?explain=1` or JSON).
+  `search`/`ask*`/`entities`/`action-items` take `category_id` (subtree), `tags` (comma, OR; with `category_id` AND), `since`/`until` (`YYYY-MM-DD`, bad -> 400).
+  `ask*` `project=` is resolved by `categories.resolve_node` BEFORE rag: several matches -> 409 `{error:"ambiguous",candidates}`, rag not called.
+- `GET /entities` (:974; reply `{success,total,limit,offset,min_meetings,type_counts,type_counts_all,entities}`: counts per type under every filter except `type`; `type_counts` only entities with `meeting_count >= min_meetings` (default 2, 1 with `q`), `type_counts_all` includes one-offs; `total` follows the `type` filter), `/entities/<eid>` (:1055), `GET /action-items` (:1129), `GET /stats` (:1420).
+- Tasks (K5 4.15.0, 4.35.0 ADR-056): `PATCH /action-items/<aid>` (:1357; `_task_action` :1332) body `{status: open|done|cancelled}` OR `{action: approve|reject|edit, task?, due_date?}` (not both; `edit` needs text or ISO date): bad body 400, missing 404, refused move 409 `INVALID_TRANSITION`. Writes `commitments.apply_action` (`web` for UI token, else `mcp` with `dedupe`) — same path as brief buttons.
+  `POST /action-items/<id>/postpone` (:1383, `{days 1|7|30}`), `POST /action-events/<id>/undo` (:1396; agent: only `source='mcp'` events, `NOT_MCP_EVENT`/`UNDO_NOT_LAST`).
+  `GET /action-items`: `status` is any of `commitments.STATUSES` or `all`; `all` and the default leave `legacy` out (:1169); `status=proposed` uses `proposal_queue` order and, UI caller only, `mark_shown(source='web')` starts the 3-day clock (:1312). The 4.39.0 Telegram deck calls `mark_shown(source='telegram'|'bot')` itself, not through this route.
+- Agent rules (4.26.0, non-UI): category create stamps `created_source='mcp'`, name <=60 (`AGENT_CATEGORY_NAME_MAX`); `bulk-category`: `ids` only, <=5 (`BULK_LIMIT`), private-direction exit -> 403 `PRIVATE_CATEGORY_CHANGE` / 503 `PRIVACY_CHECK_FAILED`; `PUT /<tid>/tags` adds existing tags only (`source='mcp'`); agent repeats dedupe -> `created:false`.
+- Gotchas: entity `min_meetings=2` when no `q`; category name unique casefold AMONG SIBLINGS (v47); action-items period by `meeting_date`. `owner` filter is EXACT on canonical name OR graph aliases (alias key `enrichment._normalize`, not SQL `LOWER()`, which does not fold Cyrillic); raw `owner_name` does not filter. MCP `commitments.list_commitments` is deliberately wider (substring over canonical/raw/aliases).
 
-last-verified: 2026-10-28 (task-approval 4.35.0: action-items PATCH/GET, memory.py lines :1130-1380 re-read); 2026-10-25 (mcp-telegram-automation 4.31.0: chat routes); 2026-10-20 (mcp-archive-org 4.26.0, memory.py re-read)
-4.26.0 agent rules in memory.py (`_is_ui` :45): category create stamps `categories.created_source='mcp'`, agent name <=60 (`AGENT_CATEGORY_NAME_MAX`); `bulk-category` for an agent: `ids` only, <=5 (`BULK_LIMIT`), private-direction exit -> 403 `PRIVATE_CATEGORY_CHANGE`/503 `PRIVACY_CHECK_FAILED`; `PUT /<tid>/tags` for an agent adds existing tags only (`source='mcp'`); action-items PATCH/`POST /action-items/<id>/postpone {days 1|7|30}` and `POST /action-events/<id>/undo` (agent: only `source='mcp'` events, `NOT_MCP_EVENT`/`UNDO_NOT_LAST`; agent repeats dedupe via `commitments.apply_action(dedupe=True)` -> `created:false`).
-## memory.py (~1260) — `/api/memory/*` (memory graph, RAG, categories, tags)
-Depends on: enrichment, retrieval, rag, embeddings, categories, commitments.
-- Categories: `GET /categories` (:198, `categories.list_tree`, a node carries `path`), `POST` (:269), `PATCH/DELETE
-  /<cid>` (:296/336), `POST /<cid>/merge` (:354). `PATCH /transcriptions/<tid>/category` (:380), `GET
-  .../suggest-category` (:398, k-NN), `POST .../bulk-category` (:411), `POST .../<tid>/enrich` (:628).
-- Rules (4.6.0, ADR-023; direction→project tree, `parent_id`, v45): 409 `duplicate` (a duplicate among siblings,
-  `conflict{id,path}`), 409 `has_projects` (deleting/merging a direction), `bad_name` on `→`; PATCH with a new `parent_id`
-  or `name` → re-embed of the subtree; the response carries `reembed{mode,count,stale}` (`categories.schedule_records_reembed`).
-- Tags: `GET/POST /tags` (:488/495), `PATCH/DELETE /tags/<id>` (:517/544), `POST /tags/merge` (:556), `PUT /<tid>/tags`
-  (:574, `{add,remove}`), `POST /<tid>/tags/suggestions` (:598, `{accept,dismiss}` only from `suggested_tags_json`, otherwise 400).
-- `POST /backfill` (:650) + `/backfill/status` (:712, SSE channel "backfill"), `POST /import` (:718).
-- Search/RAG: `GET /search` (:741, hybrid), `POST /ask` (:763), `POST /ask/stream` (:809, SSE), `POST
-  /ask/<ask_id>/rate` (:859, `{rating:1|-1,note?}` → `rag.rate_ask` → `ask_log`).
-  `ask*` accept `channel` (`ui` default | `mcp`) — every successful question is logged (`rag._log_ask`);
-  `search`/`ask*` accept `explain` (`?explain=1` or JSON, `_parse_explain()`; `why` survives in `sources`).
-  `search`/`ask*`/`entities`/`action-items` accept `category_id` (expands the subtree), `tags` (comma, OR; with
-  `category_id` — AND), `since`/`until` (`YYYY-MM-DD`, invalid → 400 from `categories.parse_date`).
-  `ask*` `project=` is resolved by `categories.resolve_node` BEFORE rag: several matches → 409
-  `{error:"ambiguous",candidates}`, rag is not called.
-- `GET /entities` (:883), `/entities/<eid>` (:964), `GET /action-items` (:1039), `GET /stats` (:1241).
-- `PATCH /action-items/<aid>` (`update_action_item` :1357, K5 4.15.0) `{status: open|done|cancelled}` OR (4.35.0, ADR-056) `{action: approve|reject|edit,
-  task?, due_date?}` (not both; `edit` needs text or ISO date): bad body → 400; missing → 404; a refused move → 409 `INVALID_TRANSITION` (`_task_action` :1332).
-  Writes `commitments.apply_action` (`web` for the UI token, else `mcp` with `dedupe`) — the same path as the brief buttons. `GET /action-items`
-  (4.35.0): `status` is any of `commitments.STATUSES` or `all`; `all` and the default leave `legacy` out (:1169); `status=proposed` uses `proposal_queue` order and,
-  for the UI caller only, `mark_shown(source='web')` starts the 3-day clock (:1308). `POST /action-items/<id>/postpone` stays.
-- Gotchas: entity `min_meetings=2` if there is no `q`; a category name is unique casefold AMONG SIBLINGS (v47); action-items
-  period by `meeting_date`. The `owner` filter is an EXACT match on the canonical name OR graph aliases (the alias key is
-  `enrichment._normalize`, not SQL `LOWER()`, which does not fold Cyrillic); the raw `owner_name` does not filter. MCP
-  (`commitments.list_commitments`) is deliberately wider: a substring over canonical/raw/aliases.
+## research.py (~150) — `/api/research/*`
+Brand research (Phase 18), logic in `services/research.py`. `GET /preview` (:64, 0 tokens), `POST /originals` (:88, markdown), `POST /summary` (:123, SSE map-reduce Haiku, `localize_sse` :141). All accept `category_id`/`tags`/`since`/`until` via `_parse_axes()`. No gate entries.
 
-## research.py (~130) — `/api/research/*`
-Brand research (Phase 18), logic in `services/research.py`. `GET /preview` (:63, 0 tokens), `POST /originals`
-(:87, markdown), `POST /summary` (:110, SSE map-reduce Haiku). All three accept `category_id`/`tags`/`since`/`until`
-via `_parse_axes()` → `categories.parse_filter/parse_tags/parse_date`.
-
-## telegram.py (~1130) — `/api/telegram/*`
-Shared-secret auth; the media path is confined to `TELEGRAM_MEDIA_DIR`; dedup `(chat_id,message_id)`; backfill — embeddings without Claude.
-- `POST /ingest` (:366, localhost+token): media — a placeholder row synchronously, the job does an `UPDATE` (`_finalize_media`),
-  otherwise a message "in flight" is invisible to dedup/watermark. Whisper with `decode_options_for('telegram', db_path)`
-  (:573-576). `meeting_date` from `tg_date` (`_meeting_date`, local day; v30 fixed old records).
-- `GET /status` (:628), `/dialogs` (:637; listener rows carry `first_name/last_name/phone/bot/deleted`), `GET /chats`
-  (:647, filter `category_id`, a row carries `tags`), `POST /chats` (:675), `POST /chats/toggle` (:767).
-- `PUT /chats/<int(signed=True):chat_id>/tags` (:723) `{tags:[names]}` — a full replacement (`categories.apply_chat_tags`),
-  retroactively to messages with `source='chat'`; unlinking removes only `source='chat'`.
-- `GET /coverage` (:854): per monitored chat `archived_last_date/live_last_date/lag_days/unread_count/migrated_to` +
-  `status` ok|behind|never_ingested|migrated|not_listed|unknown; the cursor comes from the listener's `iter_dialogs` (no second Telethon session);
-  listener offline → 200 `live:false` (not 503, unlike `/dialogs`). `behind_messages` only for supergroups `-100…` (in the others
-  `message_id` comes from the account's global sequence).
-- `POST /edited` (:939), `/deleted` (:980), `/repair` (:1035; targeted repair of gaps by id via
-  `get_messages(ids=…)`, `None` = deleted by the author; `-100…` only, for the others `/backfill`), `POST /backfill` (:1093, by dates).
+## telegram.py (~1230) — `/api/telegram/*`
+Auth: `_authorized` :94 (shared secret; `_is_localhost` :90); media path confined to `TELEGRAM_MEDIA_DIR` (`_safe_media_path`); dedup `(chat_id,message_id)`; backfill — embeddings without Claude.
+- `POST /ingest` (:368, localhost+token): media = placeholder row synchronously, job later `UPDATE`s (`_finalize_media` :245), else an in-flight message is invisible to dedup/watermark. Whisper uses `decode_options_for('telegram', db_path)` (:577). `meeting_date` from `tg_date` (`_meeting_date` :160, local day).
+- `GET /status` (:630), `GET /dialogs` (:652; listener rows carry `first_name/last_name/phone/bot/deleted`).
+- Chat routes (4.31.0; logic `services-telegram.md` § telegram_chats.py): `GET /chats[?category_id=]` (:673, rows carry `tags`), `PATCH /chats/<id>/category` (:732, body must contain `category_id`, int or null), `POST /chats/<id>/disable` (:748, `recovery:"telegram_enable_chat"`), `POST /chats/<id>/enable` (:761, gated; creates from listener `/dialogs` when unknown), `PUT /chats/<id>/tags` (:831, `{tags:[names]}` full replacement via `categories.apply_chat_tags`, retroactive to `source='chat'` messages only). `<id>` is `int(signed=True)`.
+- `_change_source()` :725 -> journal source `ui` for UI token else `mcp`. `_chat_change` :698 maps `NotMonitored` 404 `NOT_MONITORED`, `PrivateCategoryChange` 403 `PRIVATE_CATEGORY_CHANGE`, `ListenerOffline` 503 `LISTENER_OFFLINE`, `PrivacyError` 503 `PRIVACY_CHECK_FAILED`, `ValueError` 400 `INVALID_ARGUMENT`. Non-`ui` `GET /chats` and `/dialogs` pass `privacy.filter_chats` (stop word/private direction -> row dropped; failure -> 503 refuse all); agent `/dialogs` returns only `{chat_id,title,type,monitored}`. Texts `telegram.err.*`.
+- GOTCHA: older `POST /chats` upsert (:783) and `POST /chats/toggle` (:875, SPA) change chats WITHOUT a journal row, and are not in the gate.
+- `GET /coverage` (:962): per monitored chat `archived_last_date/live_last_date/lag_days/unread_count/migrated_to` + `status` ok|behind|never_ingested|migrated|not_listed|unknown (`_coverage_verdict` :937); cursor from listener `iter_dialogs`; listener offline -> 200 `live:false` (not 503). `behind_messages` only for supergroups `-100…`.
+- `POST /edited` (:1043), `/deleted` (:1084, gate-exempt), `/repair` (:1139; targeted gap repair by id via `get_messages(ids=…)`, `None` = deleted by author; `-100…` only, others use `/backfill`; real run gated for agents, `dry_run` is not), `POST /backfill` (:1196, by dates, gated).
+- 4.39.0 note: `i18n_catalog/telegram.py` gained `telegram.deck.*` (used by the deck/Mini App, not by these routes).

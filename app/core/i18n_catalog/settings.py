@@ -167,3 +167,107 @@ MESSAGES: dict = {
         "en": "The owner (self) speaker cannot be renamed",
     },
 }
+MESSAGES.update({
+    "settings.tgcards.err.url": {
+        "uk": "Ця адреса не підходить",
+        "en": "This address does not work",
+    },
+    "settings.tgcards.err.noBot": {
+        "uk": "Спершу підключіть бота",
+        "en": "Connect the bot first",
+    },
+    "settings.tgcards.err.chat": {
+        "uk": "Цього чату немає серед знайдених; натисніть пошук ще раз",
+        "en": "That chat is not among the found ones; search again",
+    },
+    "settings.tgcards.err.telegram": {
+        "uk": "Telegram не відповів",
+        "en": "Telegram did not answer",
+    },
+    "settings.tgcards.reason.no_bot": {
+        "uk": "Бот ще не підключений",
+        "en": "The bot is not connected yet",
+    },
+    "settings.tgcards.reason.group_chat": {
+        "uk": "Потрібен особистий чат із ботом, а не група",
+        "en": "A private chat with the bot is needed, not a group",
+    },
+    "settings.tgcards.reason.no_public_url": {
+        "uk": "Адресу ще не задано",
+        "en": "The address is not set yet",
+    },
+    "settings.tgcards.reason.not_https": {
+        "uk": "Адреса має починатися з https://",
+        "en": "The address must start with https://",
+    },
+    "settings.tgcards.reason.local_address": {
+        "uk": "Це локальна адреса, телефон її не побачить",
+        "en": "This is a local address; the phone cannot reach it",
+    },
+    "settings.tgcards.reason.unreachable": {
+        "uk": "Адреса не відповідає; перевірте tailscale serve",
+        "en": "The address does not answer; check tailscale serve",
+    },
+})
+# google-workspace-connect-06
+MESSAGES.update({
+    "settings.google.err.notFound": {
+        "uk": "Акаунт Google не знайдено",
+        "en": "Google account not found",
+    },
+    "settings.google.err.driveFlag": {
+        "uk": "drive_enabled має бути true або false",
+        "en": "drive_enabled must be true or false",
+    },
+})
+# watched-folders-04
+MESSAGES.update({
+    "settings.watch.err.pathNotAllowed": {
+        "uk": "Папка поза дозволеними коренями (RECALL_IMPORT_ROOTS)",
+        "en": "The folder is outside the allowed roots (RECALL_IMPORT_ROOTS)",
+    },
+    "settings.watch.err.overlap": {
+        "uk": "Ця папка вже відстежується або перетинається з іншою відстежуваною папкою",
+        "en": "This folder is already watched or overlaps another watched folder",
+    },
+    "settings.watch.err.body": {
+        "uk": "Тіло запиту має бути обʼєктом JSON",
+        "en": "The request body must be a JSON object",
+    },
+    "settings.watch.err.path": {
+        "uk": "Потрібен шлях до папки",
+        "en": "A folder path is required",
+    },
+    "settings.watch.err.notAFolder": {
+        "uk": "Такої папки немає",
+        "en": "No such folder",
+    },
+    "settings.watch.err.category": {
+        "uk": "Такого напрямку немає",
+        "en": "No such direction",
+    },
+    "settings.watch.err.enrich": {
+        "uk": "enrich має бути true або false",
+        "en": "enrich must be true or false",
+    },
+    "settings.watch.err.enabled": {
+        "uk": "enabled має бути true або false",
+        "en": "enabled must be true or false",
+    },
+    "settings.watch.err.status": {
+        "uk": "Невідомий стан файлу",
+        "en": "Unknown file status",
+    },
+    "settings.watch.err.notFound": {
+        "uk": "Відстежувану папку не знайдено",
+        "en": "Watched folder not found",
+    },
+    "settings.watch.err.pollerOff": {
+        "uk": "Стеження за папками не запущене (застосунок без фонових задач)",
+        "en": "Folder watching is not running (the app runs without background tasks)",
+    },
+    "settings.watch.err.useUi": {
+        "uk": "Змінити папку можна лише в інтерфейсі Recall",
+        "en": "A folder can be changed only in the Recall interface",
+    },
+})

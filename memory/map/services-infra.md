@@ -1,6 +1,6 @@
 # services — infrastructure
 
-last-verified: 2026-10-28 (wave2-recording-calls 4.36.0: DEVICE_ACCESS_DENIED); 2026-10-28 (task-approval 4.35.0: v59, INVALID_TRANSITION); 2026-10-25 (mcp-telegram-automation 4.31.0: gate line, error codes); 2026-10-21 (mcp-pipeline 4.27.0: job result, SLOW_KINDS, error codes, gate lines re-read); 2026-10-20 (retranscribe-versions 4.25.0: SLOW_KINDS, error_codes); 2026-10-19 (mcp-mail-and-keys, 4.24.0; gate/summaries line numbers re-read)
+last-verified: 2026-11-12 (4.47.0 pricing line, v65); 2026-11-02 (tg-task-miniapp 4.39.0: v61, Mini App auth class); 2026-10-28 (wave2-recording-calls 4.36.0: DEVICE_ACCESS_DENIED); 2026-10-28 (task-approval 4.35.0: v59, INVALID_TRANSITION); 2026-10-25 (mcp-telegram-automation 4.31.0: gate line, error codes); 2026-10-21 (mcp-pipeline 4.27.0: job result, SLOW_KINDS, error codes, gate lines re-read); 2026-10-20 (retranscribe-versions 4.25.0: SLOW_KINDS, error_codes); 2026-10-19 (mcp-mail-and-keys, 4.24.0; gate/summaries line numbers re-read)
 
 Part of `app/services/*`; hub — [services.md](services.md).
 
@@ -40,12 +40,12 @@ Part of `app/services/*`; hub — [services.md](services.md).
     `recording_active(default=True)` -> 409 `RECORDING_ACTIVE`; `approval_summaries.build`; `approvals.busy()` -> 409; `approvals.ask`
     -> approved / 403 / 409 / 503), `register(app)` :211. Registered in `app.py:1093` after `auth.register`, before `audit_hooks`.
     `Precondition`/`Unsummarisable` give the ceiling slot back (`_untake` :107). `X-Recall-Note` -> `_clean_note` (60 chars, no «»).
-  - 4.26.0 (line numbers superseded by 4.27.0 below): `_CONDITIONAL_D_ROUTES` = `transcription.retranscribe_transcription` gated for a non-`ui` caller only when `retranscribe.would_evict`; the view passes `allow_evict` to `retranscribe.submit`, else the job fails `EVICTION_NOT_APPROVED` (409). `_NON_UI_CHECKS`: private-direction delete/merge -> 403 `PRIVATE_CATEGORY_CHANGE`; `transcript delete` with a live job -> 409 `JOB_ACTIVE`. `error_codes.py` +`NOT_MCP_EVENT` 403, `UNDO_NOT_LAST` 409, `OWNER_AUTHORED` 403, `USE_UI` 403, `SPEAKER_ID_REQUIRED` 400, `IS_SELF` 403, `JOB_ACTIVE` 409, `BULK_LIMIT` 400, `EVICTION_NOT_APPROVED` 409.
+  - 4.26.0: `_CONDITIONAL_D_ROUTES` = `transcription.retranscribe_transcription` gated for non-`ui` only when `retranscribe.would_evict` (else job fails `EVICTION_NOT_APPROVED` 409). `_NON_UI_CHECKS`: private-direction delete/merge -> 403 `PRIVATE_CATEGORY_CHANGE`; transcript delete with a live job -> 409 `JOB_ACTIVE`. `error_codes.py` +`NOT_MCP_EVENT`, `UNDO_NOT_LAST`, `OWNER_AUTHORED`, `USE_UI`, `SPEAKER_ID_REQUIRED`, `IS_SELF`, `JOB_ACTIVE`, `BULK_LIMIT`, `EVICTION_NOT_APPROVED`.
   - 4.27.0 (current lines; the older line numbers above are stale): `D_ACTIONS` :46 now 18 (+`document_import_folder`, `document_reparse`, `video_describe_claude`); `_D_ROUTES` :55 = 19 entries
     (+`documents.import_folder`, `documents.reparse_document`, `documents.reparse_job`; the last two share `document_reparse`); `_CONDITIONAL_D_ROUTES` :104 +=
     `transcription.analyze_video_endpoint` -> `_video_describes_with_claude` :85 (non-`ui`, `describe` true or implied by a sent `vision_backend`, effective backend `claude`; non-dict body raises -> gated);
-    `_D_EXEMPT` :109, `_gate` :199, `register` :270. `approval_summaries`: `_import_folder` :421 (uses `documents.import_folder_plan`; a refusal the view would give -> `Precondition`, no dialog),
-    `_document_reparse` :442 (`documents.reparse_target`, `ReparseError`), `_video_describe_claude` :458 (no video -> 200 `NO_VIDEO` Precondition), `BUILDERS` :474, `_NON_UI_CHECKS` :533, `build` :540, `render` :605, `one_line` :625.
+    `_D_EXEMPT` :109, `_gate` :199, `register` :270. `approval_summaries`: `_import_folder` :421 (a refusal the view would give -> `Precondition`, no dialog), `_document_reparse` :442, `_video_describe_claude` :458 (no video -> `Precondition`), `BUILDERS` :474, `_NON_UI_CHECKS` :533.
+  - 4.44.2: `_document_reparse` writes `extra = "claude|<file>"` or `"noclaude|<file>"` (record `mail_enrich == 0`); `_impact_key` picks `approvals.impact.document_reparse_no_claude` for the second in `render` and `one_line`; the source-file line reads the part after `|`.
     `recording/state.py::RECORDING_BLOCKED` :16 declares `transcribe`, `video_analyze:describe_local`, `transcript_suggest_meta`, `transcript_ai:enrich`, `settings:copilot_disable`; `recording_active` :25.
     `job_queue.active_job_for_transcription` is now :432.
   - 4.32.0 (mcp-recording-live): `D_ACTIONS` :50 now 21 (+`recording_stop`, `recording_cancel_own`; routes `recording.stop_recording`, `recording.discard_recording` :134-135, `_always`, so gated for non-`ui` only);
@@ -55,29 +55,25 @@ Part of `app/services/*`; hub — [services.md](services.md).
   - 4.31.0: `D_ACTIONS` :46 now 19 (+`telegram_enable_chat`), `_D_ROUTES` :56 = 20 (+`telegram.tg_enable_chat`); `approval_summaries._telegram_enable_chat` :351 (dialog text from DB). `error_codes.py` +`PRIVATE_CATEGORY_CHANGE` 403 (:76, was mail-only, now also chats),
     `LISTENER_OFFLINE` 503 (:111), `NOT_MONITORED` 404 (:115); `UNDO_NOT_LAST` 409 (:93) is also the chat-undo refusal. Texts `approvals.*`, `automation.*`, `telegram.*` catalogs gained the keys.
   - 4.34.0: `D_ACTIONS` +`calendar_disconnect`, `_D_ROUTES` = 21 (+`settings_api.disconnect_calendar`); `approval_summaries._calendar_disconnect` :405 (label + event count from DB, `_KIND_TABLE["calendar"]`); `error_codes.py` +`CALENDAR_POLLER_OFF` 503 (:80).
+  - 4.42.0: `D_ACTIONS` +`google_disconnect` (now 23, `approval_gate.py:50-61`), `_D_ROUTES` = 22 (+`settings_api.disconnect_google` :93); `approval_summaries._google_disconnect` :417 (address + enabled-label count from DB, `_KIND_TABLE["google_account"]="mail_accounts"`); `error_codes.py:127-134` +`GOOGLE_NOT_CONFIGURED` 400, `GOOGLE_AUTH_FAILED|REAUTH_REQUIRED` 409, `GOOGLE_ACCESS_DENIED` 403, `GOOGLE_API_FAILED` 502, `GOOGLE_RATE_LIMITED` 429, `DRIVE_POLLER_OFF` 503.
   - 4.35.0 (task-approval): no new D route (approve/reject/edit of a proposal are not destructive); `error_codes.py:41` `INVALID_TRANSITION` 409 is the refusal of a status-machine move (`commitments.apply_action` `ValueError`). Migration v59 (`migrations.py:2318`): `action_items` +`for_whom, confidence, importance, text_key, first_shown_at, decided_at, pre_legacy_status` (+2 indexes), `action_item_events.payload_json`, every pre-existing row -> `status='legacy'`. Setting `TASK_PROPOSAL_MIN_CONFIDENCE` (`settings.py:455`).
   - 4.36.0 (wave2-recording-calls): `error_codes.py` +`DEVICE_ACCESS_DENIED` 403 (:123, Windows refused a capture stream).
-  - `app/services/approvals.py` (stdlib only): `ask(text, timeout_s)` :120 -> `Decision(status approved|denied|unavailable|pending)`;
-    `APPROVAL_TIMEOUT_S=45`; `_slot` lock = one dialog at a time (`busy()` :116); `_show_dialog` :72 = `MessageBoxW` on a daemon thread
-    (the test seam, replaced in `tests/conftest.py`); on timeout `_close_window` :101 posts «No» by the random-nonce title.
-  - `app/services/approval_summaries.py`: `BUILDERS` :387 per action (4.24.0: `_mailbox_disconnect` :340, `_mailbox_backfill` :350 validates `months`/`account_id`, no
-    account = all mailboxes, `_mailbox_label_enrich` :369, settings key removal), `build()` :407 -> `Summary | None` (None = path id names
-    nothing, the view answers 404), `Precondition`, `Unsummarisable`, `render()` :459 (dialog text, UI language `server_lang()`; `_extra_line()` adds
-    the mailbox address for label-enrich and whether a key is stored for key removal), `one_line()` :479 (audit text).
-    Texts: `app/core/i18n_catalog/approvals.py` (`approvals.*`, auto-discovered by `pkgutil`).
+  - 4.39.0 (tg-task-miniapp): no new D route and no new `error_codes` key (the Mini App reuses `INVALID_TRANSITION`, `UNDO_NOT_LAST`, `NOT_FOUND`, `PRIVACY_CHECK_FAILED`, `INVALID_ARGUMENT`). Migration v61 (`migrations.py:2378`): table `task_deck` (columns in `services-pipes-bot.md` § task_deck.py), additive, no backfill.
+    `auth.classify_request()` (`auth.py:135`) gains a third class `("telegram","init_data")`: only under `MINIAPP_API_PREFIX="/api/tg/"` and only when `X-Telegram-Init-Data` (`INIT_DATA_HEADER`) verifies (`miniapp.verify_from_env`: bot token + owner chat id from env); the gate (`:256-260`) then lets the request through without a key,
+    a present-but-invalid header -> 401 `{code:"TG_INIT_DATA_INVALID"}` (it is not retried as a normal key request), no header -> the normal path. The approval gate treats this class as non-`ui` (`approval_gate.py:223,237`); a verified initData is never accepted on any other path. The initData value and token are never logged (only the error code).
+  - 4.44.1 (watched-folders-fixes): `approval_summaries.who_lines` (`:817`) puts the who-line first: `ui` -> `approvals.who.ui` ("Request from a Recall page (interface token). If you did not ask for this right now, press No"); other actors -> `approvals.who.unknown` ("NOT from the Recall interface: MCP, a script or a program ...") plus `approvals.who.claims` when a claimed actor/tool is sent. `_watched_folder_add` (`:630`) returns `undo=True` (removing the folder undoes it); `_extra_line` shows direction and Claude on/off for `watched_folder_add` (`:804`). Migration v64 is data only (`services-watch.md`).
+  - `app/services/approvals.py` (stdlib only): `ask(text, timeout_s)` :120 -> `Decision(status approved|denied|unavailable|pending)`; `APPROVAL_TIMEOUT_S=45`; `_slot` lock = one dialog at a time (`busy()` :116);
+    `_show_dialog` :72 = `MessageBoxW` on a daemon thread (test seam, replaced in `tests/conftest.py`); on timeout `_close_window` :101 posts «No».
+  - `app/services/approval_summaries.py`: `BUILDERS` per action, `build()` -> `Summary | None` (None = path id names nothing, view answers 404), `Precondition`, `Unsummarisable`,
+    `render()` (dialog text, `server_lang()`), `one_line()` (audit text). Mailbox builders (4.24.0) validate `months`/`account_id`. Texts: `i18n_catalog/approvals.py` (`approvals.*`).
 - **Audit (4.22.0)** — `app/core/audit_hooks.py`: `register(app)` :120 (before_request timer, after_request `_write`, teardown for a 500);
   `_should_audit()` :55 (non-GET `/api/*` and `/connect/*`; the listener's valid `X-Telegram-Token` skips only non-D routes);
   `_audit_path()` :65 redacts a connect token. `app/repositories/mcp_actions.py`: `insert` :35, `query` :45 (limit 1..200, `before_id`),
   `purge_older_than(days=90)` :95; `retention.purge_mcp_actions` :119 runs at boot beside `purge_soft_deleted` (`app.py:934`).
   `recording/state.py::recording_active(*, default=False)` :23 — the gate passes `default=True` (fail closed); older callers keep fail-open.
-- **system_monitor.py** — daemon snapshot of CPU/GPU/RAM every N sec (the API does not block on `cpu_percent`).
-- **file_cleanup.py** — daemon that cleans orphan upload/youtube temp files (does not touch DB-referenced ones; read-only DB).
-- **metrics.py** — `MetricsRegistry`: `inc()`, `observe_duration()`, `render()` (Prometheus text).
-- **file_manager.py** — `FileManager`: info/list/validate/checksum, `FileInfo`.
-- **model_updates.py** — daemon that checks PyPI for a new faster-whisper (`CHECK_INTERVAL_DAYS=14`, `start_background_check`,
-  fail-silent).
+- **system_monitor.py** (CPU/GPU/RAM snapshot daemon), **file_cleanup.py** (orphan temp-file daemon, read-only DB), **metrics.py** (`MetricsRegistry`, Prometheus text), **file_manager.py** (`FileManager`), **model_updates.py** (PyPI check every 14 days, fail-silent).
 - **local_llm.py** — Ollama HTTP client: `is_available()`, `generate()`, `generate_json()`, `warmup()`, `resolve_model()`;
   `LOCAL_LLM_MODEL` default `qwen2.5:14b-instruct-q5_K_M` (`:51`), family substitution if the exact model is missing. $0; **a single
   `_GEN_LOCK` (`:46`) serializes all local calls** (GPU contention); urllib only.
 - **models.py** — `get_default_model()` (`DEFAULT_MODEL` default `claude-opus-5`, override env `CLAUDE_MODEL` without restart).
-- **pricing.py** — `MODEL_PRICES` + `estimate_cost()`; the single source of prices (rag, research, copilot/escalate, summaries).
+- **pricing.py** — `MODEL_PRICES` + `estimate_cost(model, tokens_in, tokens_out, cache_read=0)`; the single source of prices (rag, research, copilot/escalate, summaries, 4.47.0 `doc_vision.estimate_cost`). 4.47.0 adds `claude-haiku-5-5` (0.10, 0.50) (`pricing.py:22`).

@@ -41,6 +41,10 @@ _KIND_TABLE = {
 _KIND_TABLE["recording"] = "recording_sessions"
 # k6-calendar-ics
 _KIND_TABLE["calendar"] = "calendar_sources"
+# google-workspace-connect-06
+_KIND_TABLE["google_account"] = "mail_accounts"
+# watched-folders-04
+_KIND_TABLE["watched_folder"] = "watched_folders"
 
 
 class Unsummarisable(Exception):
@@ -412,6 +416,16 @@ def _calendar_disconnect(conn, va, body):
     return Summary("calendar_disconnect", "calendar", _cut(row["label"]), str(row["id"]), count, False)
 
 
+def _google_disconnect(conn, va, body):
+    row = conn.execute("SELECT id, address FROM mail_accounts WHERE id = ? AND auth_kind = 'google'",
+                       (va.get("account_id"),)).fetchone()
+    if row is None:
+        return None
+    count = conn.execute("SELECT COUNT(*) FROM mail_labels WHERE account_id = ? AND enabled = 1",
+                         (row["id"],)).fetchone()[0]
+    return Summary("google_disconnect", "google_account", _cut(row["address"]), str(row["id"]), count, False)
+
+
 def _mailbox_disconnect(conn, va, body):
     row = conn.execute("SELECT id, address FROM mail_accounts WHERE id = ?",
                        (va.get("account_id"),)).fetchone()
@@ -523,8 +537,10 @@ def _document_reparse(conn, va, body):
     if row is None:
         return None
     source = row["original_filename"] or row["source_name"] or os.path.basename(row["file_path"])
+    # a record with the "no Claude" mark re-reads embed-only: the impact line must not promise Claude
+    claude = "noclaude" if row["mail_enrich"] == 0 else "claude"
     return Summary("document_reparse", "record", _cut(record_meta.display_name(row)), str(row["id"]),
-                   1, False, extra=_cut(source, 60))
+                   1, False, extra=f"{claude}|{_cut(source, 60)}")
 
 
 def _video_describe_claude(conn, va, body):
@@ -613,6 +629,44 @@ def _recording_cancel_own(conn, va, body):
     return _recording_summary("recording_cancel_own", sid, manifest, int(elapsed))
 
 
+def _watched_folder_add(conn, va, body):
+    """Watch a folder: the path as ``plan_add`` resolved it inside the roots, the direction from
+    the DB and the Claude switch. A body ``plan_add`` refuses is the view's own answer, no dialog."""
+    from app.blueprints import settings_api
+    from app.services import watched_folders
+    if not isinstance(body, dict):
+        raise Unsummarisable("bad_body")
+    try:
+        plan = watched_folders.plan_add(_db_path(conn), body)
+    except watched_folders.WatchError as exc:
+        status, payload = settings_api.watch_refusal(exc)
+        raise Precondition(exc.code.lower(), status, payload) from None
+    direction = ""
+    if plan["category_id"] is not None:
+        row = _category(conn, plan["category_id"])
+        if row is None:
+            raise Unsummarisable("not_found")
+        direction = _cut(row["name"])
+    claude = "on" if plan["enrich"] else "off"
+    # undoable: removing the folder from watch undoes the add (fixes-03)
+    return Summary("watched_folder_add", "watched_folder", _cut(plan["path"], 60), "", 0, True,
+                   extra=f"{claude}|{direction}")
+
+
+def _watched_folder_remove(conn, va, body):
+    """Stop watching: the folder's path from the DB and the records it brought (they stay)."""
+    row = conn.execute("SELECT id, path FROM watched_folders WHERE id = ?",
+                       (va.get("folder_id"),)).fetchone()
+    if row is None:
+        return None
+    count = conn.execute(
+        "SELECT COUNT(DISTINCT transcription_id) FROM watched_files "
+        "WHERE folder_id = ? AND status = 'synced' AND transcription_id IS NOT NULL",
+        (row["id"],)).fetchone()[0]
+    return Summary("watched_folder_remove", "watched_folder", _cut(row["path"], 60), str(row["id"]),
+                   count, False)
+
+
 BUILDERS = {
     "transcription.delete_transcription": _transcript_delete,
     "transcription.bulk_delete_transcriptions": _transcript_bulk_delete,
@@ -639,9 +693,14 @@ BUILDERS = {
     "telegram.tg_repair": _telegram_repair,
     # k6-calendar-ics
     "settings_api.disconnect_calendar": _calendar_disconnect,
+    # google-workspace-connect-06
+    "settings_api.disconnect_google": _google_disconnect,
     # mcp-recording-live
     "recording.stop_recording": _recording_stop,
     "recording.discard_recording": _recording_cancel_own,
+    # watched-folders-04
+    "settings_api.add_watch_folder": _watched_folder_add,
+    "settings_api.remove_watch_folder": _watched_folder_remove,
 }
 
 
@@ -734,7 +793,7 @@ def _extra_line(s: Summary, lang: str) -> str | None:
             return tr("approvals.extra.direction_none", lang=lang)
         return tr("approvals.extra.direction", lang=lang, name=s.extra)
     if s.action == "document_reparse":
-        return tr("approvals.extra.source_file", lang=lang, name=s.extra)
+        return tr("approvals.extra.source_file", lang=lang, name=(s.extra or "").partition("|")[2])
     if s.action == "telegram_enable_chat":
         state, _, direction = (s.extra or "known").partition("|")
         line = tr("approvals.extra.tg_chat_new" if state == "new" else "approvals.extra.tg_chat_known", lang=lang)
@@ -744,6 +803,13 @@ def _extra_line(s: Summary, lang: str) -> str | None:
     if s.action == "settings_remove_anthropic_key":
         return tr("approvals.extra.key_present" if s.extra == "yes" else "approvals.extra.key_absent",
                   lang=lang)
+    if s.action == "watched_folder_add":  # watched-folders-04
+        claude, _, direction = (s.extra or "off|").partition("|")
+        lines = [tr("approvals.extra.direction", lang=lang, name=direction) if direction
+                 else tr("approvals.extra.direction_none", lang=lang),
+                 tr("approvals.extra.watch_claude_on" if claude == "on" else "approvals.extra.watch_claude_off",
+                    lang=lang)]
+        return "\n".join(lines)
     if s.action in ("recording_stop", "recording_cancel_own"):  # mcp-recording-live
         return tr("approvals.extra.started_by_agent" if s.extra == "agent" else "approvals.extra.started_by_owner",
                   lang=lang)
@@ -770,7 +836,7 @@ def render(summary: Summary, *, actor: str, claimed_actor: str | None, claimed_t
     extra = _extra_line(summary, lang)
     if extra:
         lines.append(extra)
-    lines.append(tr(f"approvals.impact.{summary.action}", lang=lang, count=summary.count))
+    lines.append(tr(_impact_key(summary), lang=lang, count=summary.count))
     lines.append(tr("approvals.undo.yes" if summary.undo else "approvals.undo.no", lang=lang))
     if note:
         lines.append(tr("approvals.note", lang=lang, note=note))
@@ -785,5 +851,11 @@ def one_line(summary: Summary, lang: str) -> str:
     return " ".join([
         tr(f"approvals.action.{summary.action}", lang=lang),
         _object_line(summary, lang) + ".",
-        tr(f"approvals.impact.{summary.action}", lang=lang, count=summary.count),
+        tr(_impact_key(summary), lang=lang, count=summary.count),
     ])
+
+
+def _impact_key(summary: Summary) -> str:
+    if summary.action == "document_reparse" and (summary.extra or "").startswith("noclaude|"):
+        return "approvals.impact.document_reparse_no_claude"
+    return f"approvals.impact.{summary.action}"

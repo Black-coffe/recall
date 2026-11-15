@@ -575,9 +575,12 @@ def relink_owners(db_path: str, *, dry_run: bool = True) -> dict:
     return stats
 
 
-def _tokens(text: str) -> set[str]:
-    return {w for w in re.findall(r"[а-яіїєґёa-z0-9']{4,}", (text or "").lower())
-            if w not in _STOPWORDS}
+def _tokens(text: str, stem: int = 0) -> set[str]:
+    """Significant tokens; ``stem`` > 0 cuts each to its first ``stem`` letters
+    (a crude uk/ru stem, used only by the dedup measurement)."""
+    words = {w for w in re.findall(r"[а-яіїєґёa-z0-9']{4,}", (text or "").lower())
+             if w not in _STOPWORDS}
+    return {w[:stem] for w in words} if stem > 0 else words
 
 
 def _term_df(conn, term: str, *, before: Optional[str] = None,
@@ -668,7 +671,8 @@ def _rare_terms(conn, task: str, *, limit: int = 2,
     return [t for _, t in scored[:limit]]
 
 
-def dedup(db_path: str, *, dry_run: bool = False, threshold: float = DEDUP_THRESHOLD) -> dict:
+def dedup(db_path: str, *, dry_run: bool = False, threshold: float = DEDUP_THRESHOLD,
+          stem: int = 0, samples: int = 15) -> dict:
     """Mark repeats of one task from different meetings (dup_of -> the most recent).
 
     The status does not change: duplicates stay in the DB and are available by direct query,
@@ -677,6 +681,9 @@ def dedup(db_path: str, *, dry_run: bool = False, threshold: float = DEDUP_THRES
     `proposed` rows take part too, so a repeat is not proposed twice (ADR-056). A row the
     owner decided on (`decided_at` set) is never marked: it may be the canonical of a group,
     and when a group has one it is preferred as the canonical.
+
+    ``stem`` (prefix length, 0 = off) and ``samples`` (how many groups to return) serve
+    the dry-run measurement of the Horizon study; the defaults are the live behaviour.
     """
     stats = {"groups": 0, "marked": 0, "samples": []}
     with get_db_connection(db_path) as conn:
@@ -695,7 +702,7 @@ def dedup(db_path: str, *, dry_run: bool = False, threshold: float = DEDUP_THRES
 
         updates: list[tuple] = []
         for items in buckets.values():
-            toks = {r["id"]: _tokens(r["task"]) for r in items}
+            toks = {r["id"]: _tokens(r["task"], stem) for r in items}
             seen: set[int] = set()
             for i, a in enumerate(items):
                 if a["id"] in seen or not toks[a["id"]]:
@@ -717,7 +724,7 @@ def dedup(db_path: str, *, dry_run: bool = False, threshold: float = DEDUP_THRES
                 for r in group:
                     if r["id"] != canonical["id"] and r["decided_at"] is None:
                         updates.append((canonical["id"], r["id"]))
-                if len(stats["samples"]) < 15:
+                if len(stats["samples"]) < samples:
                     stats["samples"].append({
                         "keep": {"id": canonical["id"], "task": canonical["task"][:80]},
                         "dups": [{"id": r["id"], "task": r["task"][:80]}
@@ -1281,7 +1288,7 @@ def stale_topics(db_path: str, *, days: int = 30, min_meetings: int = 3,
     """Topics/projects that were actively discussed and vanished from conversations for N days.
 
     The graph supplies candidates (`meeting_entities`), but THE GRAPH ITSELF IS NOT PROOF
-    OF SILENCE: enrichment covers 1035 of 3964 Telegram records, so a topic
+    OF SILENCE: enrichment covers part of the Telegram records, so a topic
     written about in a chat daily is "silent" for the graph from the moment it was last mentioned
     on a call. On the live archive some topicslied this way — «Робота is silent for 36
     days» with 80 mentions in the text, the last one four days before the digest.
@@ -1724,7 +1731,8 @@ def _cmd(args) -> int:
         # the one that writes nothing.
         res = relink_owners(db, dry_run=args.dry_run or not args.apply)
     elif args.command == "dedup":
-        res = dedup(db, dry_run=args.dry_run, threshold=args.threshold)
+        res = dedup(db, dry_run=args.dry_run, threshold=args.threshold,
+                    stem=getattr(args, "stem", 0), samples=getattr(args, "samples", 15))
     elif args.command == "stale":
         res = mark_stale(db, days=args.days, dry_run=args.dry_run)
     elif args.command == "digest":
@@ -1771,6 +1779,9 @@ def main(argv: Optional[list] = None) -> int:
     rl.add_argument("--apply", action="store_true", help="Apply instead of estimating")
     d = sub.add_parser("dedup", parents=[common], help="Mark duplicate tasks (dup_of)")
     d.add_argument("--threshold", type=float, default=DEDUP_THRESHOLD)
+    d.add_argument("--stem", type=int, default=0,
+                   help="Cut tokens to their first N letters (measurement; 0 = off)")
+    d.add_argument("--samples", type=int, default=15, help="How many groups to print")
     s = sub.add_parser("stale", parents=[common],
                        help="Old tasks with no future deadline -> stale")
     s.add_argument("--days", type=int, default=STALE_DAYS)

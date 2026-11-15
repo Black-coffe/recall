@@ -192,7 +192,7 @@ def test_no_line_when_nothing_hidden(db, monkeypatch):
                                                      "transcription_id": 1}]})
     sent = []
     run_pipe(_pipe(), db_path=db, deliver=sent.append)
-    assert "Надіслати звіт" in sent[0] and "🔒" not in sent[0]
+    assert "Надіслати звіт" not in sent[0] and "/tasks" in sent[0] and "🔒" not in sent[0]
 
 
 def test_masks_applied_to_delivered_text(db, claude, monkeypatch):

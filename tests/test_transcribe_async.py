@@ -436,6 +436,14 @@ class TestInheritance:
             conn.close()
         assert links == sorted([(andriy, "owner"), (olena, "owner")])
 
+    def test_owner_api_key_never_reaches_a_test(self):
+        """`import config` loads the owner's .env (load_dotenv at module level); its
+        ANTHROPIC_API_KEY must not reach a test, or the queued enrichment job calls the live API."""
+        import config  # noqa: F401 - the module-level load_dotenv is the leak under test
+        from app.services import text_polishing
+        assert "ANTHROPIC_API_KEY" not in os.environ, "owner ANTHROPIC_API_KEY leaked into the test process"
+        assert not text_polishing.is_available()
+
 
 # ============================================================ import roots helper
 

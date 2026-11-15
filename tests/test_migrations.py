@@ -1349,7 +1349,7 @@ def test_v60_meeting_brief_sent_is_additive_and_idempotent(tmp_path: Path):
     init_database(db)
     conn = sqlite3.connect(db)
     try:
-        assert _schema_version(conn) == 60
+        assert _schema_version(conn) >= 60
         cols = _columns(conn, 'meeting_brief_sent')
         for col in ('event_id', 'start_utc', 'status', 'attempts', 'last_error', 'sent_at'):
             assert col in cols, col
@@ -1376,5 +1376,264 @@ def test_v60_meeting_brief_sent_is_additive_and_idempotent(tmp_path: Path):
         assert conn.execute("SELECT COUNT(*) FROM schema_versions WHERE version = 60"
                             ).fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM meeting_brief_sent").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+
+def test_v61_task_deck_is_additive_and_idempotent(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE IF EXISTS task_deck")
+    conn.execute("DELETE FROM schema_versions WHERE version >= 61")
+    conn.commit()
+    conn.close()
+
+    init_database(db)
+    conn = sqlite3.connect(db)
+    try:
+        assert _schema_version(conn) >= 61
+        cols = _columns(conn, 'task_deck')
+        for col in ('day', 'item_id', 'pos', 'kind', 'state', 'decision', 'event_ids',
+                    'seen_at', 'decided_at'):
+            assert col in cols, col
+        assert cols['state']['default'] == "'pending'"
+        conn.execute("INSERT INTO task_deck (day, item_id, pos, kind) "
+                     "VALUES ('2026-11-02', 1, 0, 'proposal')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO task_deck (day, item_id, pos, kind) "
+                         "VALUES ('2026-11-02', 2, 0, 'proposal')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    init_database(db)                      # second run: no error, row untouched, one version row
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM task_deck").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM schema_versions WHERE version = 61"
+                            ).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_v62_google_columns_are_additive_and_idempotent(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    conn = sqlite3.connect(db)
+    conn.execute("INSERT INTO mail_accounts (id, address) VALUES (1, 'someone@example.org')")
+    conn.execute("INSERT INTO calendar_sources (id, label, host) VALUES (1, 'work', 'calendar.example.org')")
+    # roll the DB back to v61: the v62 columns and table do not exist yet
+    for table, col in (('mail_accounts', 'auth_kind'), ('mail_accounts', 'drive_enabled'),
+                       ('mail_accounts', 'drive_synced_at'), ('mail_labels', 'cursor_ms'),
+                       ('calendar_sources', 'kind'), ('calendar_sources', 'account_id')):
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
+    conn.execute("DROP TABLE drive_files")
+    conn.execute("DELETE FROM schema_versions WHERE version >= 62")
+    conn.commit()
+    conn.close()
+
+    init_database(db)
+    conn = sqlite3.connect(db)
+    try:
+        assert _schema_version(conn) >= 62
+        ma = _columns(conn, 'mail_accounts')
+        assert ma['auth_kind']['notnull'] and ma['auth_kind']['default'] == "'imap'"
+        assert ma['drive_enabled']['notnull'] and ma['drive_enabled']['default'] == '0'
+        assert 'drive_synced_at' in ma
+        assert 'cursor_ms' in _columns(conn, 'mail_labels')
+        cs = _columns(conn, 'calendar_sources')
+        assert cs['kind']['notnull'] and cs['kind']['default'] == "'ics'"
+        assert 'account_id' in cs
+        df = _columns(conn, 'drive_files')
+        for col in ('account_id', 'file_id', 'name', 'mime', 'modified_time', 'size_bytes',
+                    'transcription_id', 'status', 'seen_at'):
+            assert col in df, col
+        assert conn.execute("SELECT auth_kind, drive_enabled FROM mail_accounts").fetchone() == ('imap', 0)
+        assert conn.execute("SELECT kind FROM calendar_sources").fetchone() == ('ics',)
+        conn.execute("INSERT INTO drive_files (account_id, file_id) VALUES (1, 'f1')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO drive_files (account_id, file_id) VALUES (1, 'f1')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    init_database(db)                      # second run: no error, rows untouched, one version row
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM drive_files").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM schema_versions WHERE version = 62"
+                            ).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_v63_watched_folders_is_additive_and_idempotent(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    conn = sqlite3.connect(db)
+    assert _schema_version(conn) >= 63
+    tables_before = {r[0]: r[1] for r in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
+        "AND name NOT IN ('watched_folders', 'watched_files')")}
+    # roll the DB back to v62: the v63 tables do not exist yet
+    conn.execute("DROP TABLE watched_files")
+    conn.execute("DROP TABLE watched_folders")
+    conn.execute("DELETE FROM schema_versions WHERE version >= 63")
+    conn.commit()
+    conn.close()
+
+    init_database(db)
+    conn = sqlite3.connect(db)
+    try:
+        assert _schema_version(conn) >= 63
+        folders = _columns(conn, 'watched_folders')
+        for col in ('id', 'path', 'path_key', 'category_id', 'enrich', 'enabled', 'status',
+                    'last_error_code', 'last_scan_at', 'last_ok_at', 'pending', 'created_at',
+                    'created_by'):
+            assert col in folders, col
+        assert folders['enrich']['notnull'] and folders['enrich']['default'] == '0'
+        assert folders['enabled']['notnull'] and folders['enabled']['default'] == '1'
+        assert folders['status']['notnull'] and folders['status']['default'] == "'new'"
+        assert folders['pending']['notnull'] and folders['pending']['default'] == '0'
+        files = _columns(conn, 'watched_files')
+        for col in ('id', 'folder_id', 'rel_path', 'rel_key', 'size_bytes', 'mtime_ns', 'file_hash',
+                    'probe_size', 'probe_mtime_ns', 'transcription_id', 'status', 'reason',
+                    'missing_since', 'first_seen_at', 'seen_at', 'synced_at'):
+            assert col in files, col
+        indexed = {tuple(r[2] for r in conn.execute(f"PRAGMA index_info({ix[1]})"))
+                   for ix in conn.execute("PRAGMA index_list(watched_files)")}
+        assert ('transcription_id',) in indexed
+        assert ('folder_id', 'file_hash') in indexed
+        assert ('folder_id', 'rel_key') in indexed
+        conn.execute("INSERT INTO watched_folders (path, path_key, created_at) "
+                     "VALUES ('C:\\docs', 'c:\\docs', '2026-11-10')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO watched_folders (path, path_key, created_at) "
+                         "VALUES ('C:\\Docs', 'c:\\docs', '2026-11-10')")
+        conn.execute("INSERT INTO watched_files (folder_id, rel_path, rel_key, status, first_seen_at) "
+                     "VALUES (1, 'a.pdf', 'a.pdf', 'waiting', '2026-11-10')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO watched_files (folder_id, rel_path, rel_key, status, first_seen_at) "
+                         "VALUES (1, 'A.pdf', 'a.pdf', 'waiting', '2026-11-10')")
+        conn.commit()
+        tables_after = {r[0]: r[1] for r in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT IN ('watched_folders', 'watched_files')")}
+        assert tables_after == tables_before
+    finally:
+        conn.close()
+
+    init_database(db)                      # second run: no error, rows untouched, one version row
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM watched_folders").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM watched_files").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM schema_versions WHERE version = 63"
+                            ).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_v64_marks_drive_and_claude_off_folder_records_once(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    conn = sqlite3.connect(db)
+    assert _schema_version(conn) >= 64
+
+    def rec(name, mark=None):
+        return conn.execute("INSERT INTO transcriptions (source_type, source_name, transcript_text, "
+                            "mail_enrich) VALUES ('document', ?, 'text', ?)", (name, mark)).lastrowid
+
+    drive, off, on, plain, linked_off, drive_marked = (rec('drive.pdf'), rec('off.md'), rec('on.md'),
+                                                  rec('plain.md'), rec('linked.md'), rec('drive-marked.pdf', 1))
+    aid = 1  # drive_files has no foreign key; the account row is not needed
+    conn.execute("INSERT INTO drive_files (account_id, file_id, transcription_id, status, seen_at) "
+                 "VALUES (?, 'f1', ?, 'created', '2026-11-11')", (aid, drive))
+    conn.execute("INSERT INTO drive_files (account_id, file_id, transcription_id, status, seen_at) "
+                 "VALUES (?, 'f2', ?, 'created', '2026-11-11')", (aid, drive_marked))
+    off_f = conn.execute("INSERT INTO watched_folders (path, path_key, enrich, created_at) "
+                         "VALUES ('C:/off', 'c:/off', 0, '2026-11-11')").lastrowid
+    on_f = conn.execute("INSERT INTO watched_folders (path, path_key, enrich, created_at) "
+                        "VALUES ('C:/on', 'c:/on', 1, '2026-11-11')").lastrowid
+    trashed = rec('trashed.md')
+    conn.execute("INSERT INTO drive_files (account_id, file_id, transcription_id, status, seen_at) "
+                 "VALUES (?, 'f3', ?, 'duplicate', '2026-11-11')", (aid, plain))
+    for fid, rel, tid, status in ((off_f, 'off.md', off, 'synced'), (on_f, 'on.md', on, 'synced'),
+                                  (off_f, 'linked.md', linked_off, 'linked'),
+                                  (off_f, 'trashed.md', trashed, 'owner_deleted')):
+        conn.execute("INSERT INTO watched_files (folder_id, rel_path, rel_key, transcription_id, status, "
+                     "first_seen_at) VALUES (?, ?, ?, ?, ?, '2026-11-11')", (fid, rel, rel, tid, status))
+    conn.execute("DELETE FROM schema_versions WHERE version >= 64")
+    conn.commit()
+    conn.close()
+
+    for _ in range(2):                     # second run: idempotent, one version row
+        init_database(db)
+    conn = sqlite3.connect(db)
+    try:
+        marks = dict(conn.execute("SELECT id, mail_enrich FROM transcriptions"))
+        assert marks[drive] == 0 and marks[off] == 0 and marks[trashed] == 0
+        assert marks[on] is None and marks[plain] is None and marks[linked_off] is None
+        assert marks[drive_marked] == 1, "an explicit mark is left as it is"
+        assert conn.execute("SELECT COUNT(*) FROM schema_versions WHERE version = 64").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_v65_doc_picture_cache_is_additive_and_idempotent(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    conn = sqlite3.connect(db)
+    assert _schema_version(conn) >= 65
+    tables_before = {r[0]: r[1] for r in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name != 'doc_picture_cache'")}
+    conn.execute("DROP TABLE doc_picture_cache")       # roll the DB back to v64
+    conn.execute("DELETE FROM schema_versions WHERE version >= 65")
+    conn.commit()
+    conn.close()
+
+    init_database(db)
+    conn = sqlite3.connect(db)
+    try:
+        cols = _columns(conn, 'doc_picture_cache')
+        assert set(cols) == {'image_hash', 'description', 'backend', 'model', 'created_at'}
+        for col in ('description', 'backend', 'created_at'):
+            assert cols[col]['notnull'], col
+        conn.execute("INSERT INTO doc_picture_cache (image_hash, description, backend, model, created_at) "
+                     "VALUES ('a1', 'chart', 'claude', 'claude-haiku-5-5', '2026-11-12')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO doc_picture_cache (image_hash, description, backend, created_at) "
+                         "VALUES ('a1', 'again', 'local', '2026-11-12')")
+        conn.commit()
+        tables_after = {r[0]: r[1] for r in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name != 'doc_picture_cache'")}
+        assert tables_after == tables_before
+        schema = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'doc_picture_cache'").fetchone()[0]
+    finally:
+        conn.close()
+
+    init_database(db)                      # second run changes nothing
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT sql FROM sqlite_master WHERE name = 'doc_picture_cache'"
+                            ).fetchone()[0] == schema
+        assert conn.execute("SELECT image_hash, description FROM doc_picture_cache").fetchall() == [('a1', 'chart')]
+        assert conn.execute("SELECT COUNT(*) FROM schema_versions WHERE version = 65").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_v66_pipe_runs_text_is_additive_and_idempotent(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    init_database(db)                      # repeated run - no errors
+    conn = sqlite3.connect(db)
+    try:
+        cols = _columns(conn, 'pipe_runs')
+        assert 'text' in cols
+        assert not cols['text']['notnull']
+        assert 'chars' in cols             # existing columns untouched
+        assert _schema_version(conn) >= 66
     finally:
         conn.close()

@@ -35,9 +35,10 @@ check already exceeds the deadline -- only from accumulation over many rows.
 
 **Chunk boundary (Plan deltas D1, finding 8) -- not cured.** The search goes
 over `chunks`, not over the full transcript text: a string cut in half by a
-chunking seam honestly will not be found. End-to-end search over
-`transcriptions.transcript_text` is a separate search surface, left on the
-roadmap.
+chunking seam honestly will not be found. Chunks are cut only at word
+boundaries, so only a multi-word phrase can be split; measured 2026-11-12 on
+many adjacent chunk pairs: 1 lost hit of many, so a seam pass was dropped
+(roadmap N27, Dropped).
 
 **Does not import** `torch`, `numpy` embeddings, `app.services.retrieval` -- the
 module must load in the MCP stdio process without heavy models (memo
@@ -67,9 +68,10 @@ _EXCERPT_RADIUS = 80  # characters on each side of the first match
 _DEFAULT_DEADLINE_SECONDS = 5.0
 
 _CHUNK_BOUNDARY_CAVEAT = (
-    "The search goes over chunks, not over the full transcript text: a string "
-    "cut in half by a chunking seam will not be found here (end-to-end search "
-    "over transcriptions.transcript_text is a separate surface, not built yet)."
+    "The search goes over chunks, not over the full transcript text. Chunks are "
+    "cut only at word boundaries, so a single word, number or @nick is never "
+    "split; a multi-word phrase that falls exactly on a speaker change or a pause "
+    "can be missed (measured: 1 of many phrase hits)."
 )
 
 # Shown ONLY when the scan stopped early (max_scan/deadline), not when

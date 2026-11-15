@@ -2375,5 +2375,171 @@ def init_database(db_path: str):
             raise
         logger.info("Migration v60: meeting_brief_sent table")
 
+    # === v61: the frozen daily task deck (tg-task-miniapp-01) - one row per card per day ===
+    # Additive; the deck is selected once per day and read back from here afterwards.
+    if current_version < 61:
+        began_here = not conn.in_transaction
+        if began_here:
+            c.execute('BEGIN IMMEDIATE')
+        try:
+            c.execute('''CREATE TABLE IF NOT EXISTS task_deck (
+                            day TEXT NOT NULL,
+                            item_id INTEGER NOT NULL,
+                            pos INTEGER NOT NULL,
+                            kind TEXT NOT NULL,
+                            state TEXT NOT NULL DEFAULT 'pending',
+                            decision TEXT,
+                            event_ids TEXT,
+                            seen_at TEXT,
+                            decided_at TEXT,
+                            PRIMARY KEY (day, item_id),
+                            UNIQUE (day, pos))''')
+            c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                      "(61, 'task_deck: frozen daily deck of task cards')")
+            if began_here:
+                conn.commit()
+        except Exception:
+            if began_here:
+                conn.rollback()
+            raise
+        logger.info("Migration v61: task_deck table")
+
+    # === v62: Google sign-in for mail, calendar and Drive (google-workspace-connect-01) ===
+    # Additive: account kind + Drive flag, Gmail label watermark, calendar source kind, and the
+    # registry of Drive files already seen. Tokens live in the OS keyring, never here.
+    if current_version < 62:
+        for table, col, decl in (
+                ('mail_accounts', 'auth_kind', "TEXT NOT NULL DEFAULT 'imap'"),
+                ('mail_accounts', 'drive_enabled', 'INTEGER NOT NULL DEFAULT 0'),
+                ('mail_accounts', 'drive_synced_at', 'TEXT'),
+                ('mail_labels', 'cursor_ms', 'INTEGER'),
+                ('calendar_sources', 'kind', "TEXT NOT NULL DEFAULT 'ics'"),
+                ('calendar_sources', 'account_id', 'INTEGER')):
+            c.execute(f"PRAGMA table_info({table})")
+            cols = [r[1] for r in c.fetchall()]
+            if cols and col not in cols:
+                c.execute(f'ALTER TABLE {table} ADD COLUMN {col} {decl}')
+        c.execute('''CREATE TABLE IF NOT EXISTS drive_files (
+                        account_id INTEGER NOT NULL,
+                        file_id TEXT NOT NULL,
+                        name TEXT,
+                        mime TEXT,
+                        modified_time TEXT,
+                        size_bytes INTEGER,
+                        transcription_id INTEGER,
+                        status TEXT,
+                        seen_at TEXT,
+                        PRIMARY KEY (account_id, file_id))''')
+        c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                  "(62, 'Google sign-in: mail_accounts.auth_kind/drive_*, mail_labels.cursor_ms, "
+                  "calendar_sources.kind/account_id, drive_files')")
+        logger.info("Migration v62: google sign-in columns and drive_files")
+
+    # === v63: watched folders (watched-folders-01, plan C1) ===
+    # Additive: the registry of watched local folders and of the files seen in them. Paths are
+    # compared through `path_key`/`rel_key` (os.path.normcase computed in Python), never in SQL.
+    if current_version < 63:
+        began_here = not conn.in_transaction
+        if began_here:
+            c.execute('BEGIN IMMEDIATE')
+        try:
+            c.execute('''CREATE TABLE IF NOT EXISTS watched_folders (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            path TEXT NOT NULL,
+                            path_key TEXT NOT NULL UNIQUE,
+                            category_id INTEGER,
+                            enrich INTEGER NOT NULL DEFAULT 0,
+                            enabled INTEGER NOT NULL DEFAULT 1,
+                            status TEXT NOT NULL DEFAULT 'new',
+                            last_error_code TEXT,
+                            last_scan_at TEXT,
+                            last_ok_at TEXT,
+                            pending INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL,
+                            created_by TEXT)''')
+            c.execute('''CREATE TABLE IF NOT EXISTS watched_files (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            folder_id INTEGER NOT NULL,
+                            rel_path TEXT NOT NULL,
+                            rel_key TEXT NOT NULL,
+                            size_bytes INTEGER,
+                            mtime_ns INTEGER,
+                            file_hash TEXT,
+                            probe_size INTEGER,
+                            probe_mtime_ns INTEGER,
+                            transcription_id INTEGER,
+                            status TEXT NOT NULL,
+                            reason TEXT,
+                            missing_since TEXT,
+                            first_seen_at TEXT NOT NULL,
+                            seen_at TEXT,
+                            synced_at TEXT,
+                            UNIQUE (folder_id, rel_key))''')
+            c.execute('CREATE INDEX IF NOT EXISTS idx_watched_files_tid '
+                      'ON watched_files(transcription_id)')
+            c.execute('CREATE INDEX IF NOT EXISTS idx_watched_files_folder_hash '
+                      'ON watched_files(folder_id, file_hash)')
+            c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                      "(63, 'watched_folders + watched_files: local folders tracked into the archive')")
+            if began_here:
+                conn.commit()
+        except Exception:
+            if began_here:
+                conn.rollback()
+            raise
+        logger.info("Migration v63: watched_folders and watched_files")
+
+    # Migration v64 (watched-folders-fixes-01): data only. Records that must not reach Claude
+    # unasked get the "no Claude" mark `mail_enrich = 0`, which the archive-wide backfill honours:
+    # every record Drive created and the own records (live or in the trash) of a watched folder
+    # whose Claude switch is off. Only NULL marks are touched, so a second run changes nothing.
+    if current_version < 64:
+        began_here = not conn.in_transaction
+        if began_here:
+            c.execute('BEGIN IMMEDIATE')
+        try:
+            have = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if {'transcriptions', 'drive_files', 'watched_files', 'watched_folders'} <= have:
+                c.execute("UPDATE transcriptions SET mail_enrich = 0 WHERE mail_enrich IS NULL AND id IN ("
+                          "SELECT transcription_id FROM drive_files WHERE transcription_id IS NOT NULL "
+                          "AND status = 'created' "
+                          "UNION SELECT f.transcription_id FROM watched_files f "
+                          "JOIN watched_folders w ON w.id = f.folder_id "
+                          "WHERE w.enrich = 0 AND f.status IN ('synced', 'owner_deleted') "
+                          "AND f.transcription_id IS NOT NULL)")
+            c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                      "(64, 'no-Claude mark on Drive and Claude-off watched-folder records')")
+            if began_here:
+                conn.commit()
+        except Exception:
+            if began_here:
+                conn.rollback()
+            raise
+        logger.info("Migration v64: no-Claude mark on Drive and Claude-off folder records")
+
+    # === v65: doc_picture_cache (doc-visuals) - one masked description per document picture hash ===
+    # Holds the description already masked by screen_secrets, never the picture or a raw secret.
+    if current_version < 65:
+        c.execute('''CREATE TABLE IF NOT EXISTS doc_picture_cache (
+                        image_hash TEXT PRIMARY KEY,
+                        description TEXT NOT NULL,
+                        backend TEXT NOT NULL CHECK(backend IN ('claude', 'local')),
+                        model TEXT,
+                        created_at TEXT NOT NULL)''')
+        c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                  "(65, 'doc_picture_cache: masked descriptions of document pictures by image hash')")
+        logger.info("Migration v65: doc_picture_cache")
+
+    # === v66: pipe_runs.text - the brief exactly as delivered (pipe-brief-text-and-dedup-measure) ===
+    # Filled only for `ok` runs: the text already passed both privacy layers before delivery.
+    # Additive; older rows keep NULL (their text was never stored).
+    if current_version < 66:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(pipe_runs)").fetchall()}
+        if 'text' not in cols:
+            c.execute("ALTER TABLE pipe_runs ADD COLUMN text TEXT")
+        c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                  "(66, 'pipe_runs.text: delivered brief text for ok runs')")
+        logger.info("Migration v66: pipe_runs.text")
+
     conn.commit()
     conn.close()

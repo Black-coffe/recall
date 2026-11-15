@@ -266,7 +266,56 @@ def _finalize_media(db_path: str, tid: int, *, kind: str, text: str, prov: dict,
 PARSE_FAILED = "parse_failed"
 
 
-def _parse_media(file_path: str, caption: str, kind: str):
+def parse_doc_media(path: str, *, db_path: str, allow_claude: bool = True,
+                    recording_probe=None) -> dict:
+    """Parse a Telegram document the way an upload is (doc-visuals C7): the parser, then the
+    Claude table description for xlsx/csv, then the picture descriptions of a PDF/PPTX.
+    Both extra steps degrade to the plain parse without a key; parse errors propagate.
+    ``allow_claude`` and ``recording_probe`` go to the picture step (the one-off pass sets them
+    per record; live ingest keeps the defaults)."""
+    from app.services import document_ingest, document_parser
+    parsed = document_parser.parse_document(path, filename=os.path.basename(path))
+    document_ingest.describe_tabular(parsed)
+    document_ingest.describe_visuals(parsed, path, db_path=db_path, allow_claude=allow_claude,
+                                     recording_probe=recording_probe)
+    return parsed
+
+
+def pictures_allow_claude(db_path: str, chat_id) -> bool:
+    """May the pictures of a document from this chat go to Claude? (tg-private-pictures-local)
+
+    A private chat (``tg_monitored_chats.chat_type = 'user'``) and a chat filed under a private
+    direction (``privacy.private_category_ids``) keep their pictures on this machine. Any positive
+    Telegram id is private whatever its stored type (only users have positive ids; groups and
+    channels are negative). No id or a failed lookup: private (fail closed)."""
+    from app.services import privacy
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return False
+    if cid > 0:
+        return False    # only users have positive ids, whatever type a row was stored with
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT chat_type, category_id FROM tg_monitored_chats "
+                               "WHERE chat_id = ?", (cid,)).fetchone()
+            private_dirs = privacy.private_category_ids(conn) if row is not None else set()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("chat lookup failed for %s; pictures stay local", cid, exc_info=True)
+        return False
+    if row is None:
+        return True
+    chat_type, category_id = row
+    if category_id is not None and category_id in private_dirs:
+        return False
+    return chat_type != "user"
+
+
+def _parse_media(file_path: str, caption: str, kind: str, db_path: str | None = None,
+                 chat_id=None):
     """photo/document → document_parser (OCR for photos). Soft degradation: if the
     parser is unavailable/crashed — we keep the caption (the message is not lost), BUT
     the record is marked ``model_used = PARSE_FAILED`` and is visible in coverage: that is how
@@ -276,7 +325,11 @@ def _parse_media(file_path: str, caption: str, kind: str):
     from app.services import document_parser
     caption = (caption or "").strip()
     try:
-        parsed = document_parser.parse_document(file_path, filename=os.path.basename(file_path))
+        if kind == "document" and db_path:
+            parsed = parse_doc_media(file_path, db_path=db_path,
+                                     allow_claude=pictures_allow_claude(db_path, chat_id))
+        else:
+            parsed = document_parser.parse_document(file_path, filename=os.path.basename(file_path))
         body = (parsed.get("text") or "").strip()      # OCR text is already masked (document_parser)
         text = f"{caption}\n\n{body}".strip() if caption else body
         blocks = parsed.get("blocks")
@@ -462,7 +515,8 @@ def ingest():
         if not file_path or not os.path.isfile(file_path):
             return jsonify({"success": False,
                             "error": tr("telegram.err.filePath")}), 400
-        text, doc_type, structure, failed = _parse_media(file_path, caption, kind)
+        text, doc_type, structure, failed = _parse_media(file_path, caption, kind, db_path=db_path,
+                                                         chat_id=chat_id)
         tid = _persist(db_path, kind=kind, text=text, prov=prov, category_id=category_id,
                        file_path=file_path, doc_type=doc_type, segments_json=None,
                        model_used=PARSE_FAILED if failed else None, processing_time=0.0,

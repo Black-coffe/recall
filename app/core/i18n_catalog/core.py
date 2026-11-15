@@ -84,4 +84,12 @@ MESSAGES: dict = {
         "uk": "Помилка отримання статистики системи",
         "en": "Failed to get system statistics",
     },
+    "core.home.bad_date": {
+        "uk": "Невірна дата: очікується РРРР-ММ-ДД",
+        "en": "Invalid date: expected YYYY-MM-DD",
+    },
+    "core.home.privacy_failed": {
+        "uk": "Не вдалося перевірити приватність — зведення дня приховано",
+        "en": "The privacy check failed, so the day digest is withheld",
+    },
 }

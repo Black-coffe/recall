@@ -58,8 +58,8 @@ def is_configured() -> bool:
 
 
 def _call(method: str, params: Optional[dict] = None, *,
-          transport: Optional[Transport] = None) -> dict:
-    token = _token()
+          transport: Optional[Transport] = None, token: Optional[str] = None) -> dict:
+    token = token or _token()
     if not token:
         raise BotError("no TELEGRAM_BOT_TOKEN")
     url = API.format(token=token, method=method)
@@ -158,6 +158,28 @@ def whoami(*, transport: Optional[Transport] = None) -> list[dict]:
                                 "name": chat.get("title") or " ".join(
                                     x for x in (chat.get("first_name"), chat.get("last_name")) if x)
                                 or chat.get("username")}
+    return list(seen.values())
+
+
+def get_me(token: str, *, transport: Optional[Transport] = None) -> dict:
+    """Check a not-yet-saved token: the bot's own record. Failure -> BotError (no token in it)."""
+    return _call("getMe", token=token, transport=transport).get("result") or {}
+
+
+def start_senders(*, transport: Optional[Transport] = None) -> list[dict]:
+    """Private chats that sent /start to the bot (one getUpdates read): chat_id, name, username."""
+    out = _call("getUpdates", {"allowed_updates": json.dumps(["message"])}, transport=transport)
+    seen: dict = {}
+    for upd in out.get("result", []):
+        msg = upd.get("message") or {}
+        chat = msg.get("chat") or {}
+        if chat.get("type") != "private" or chat.get("id") is None:
+            continue
+        if not str(msg.get("text") or "").startswith("/start"):
+            continue
+        name = " ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x)
+        seen[str(chat["id"])] = {"chat_id": str(chat["id"]), "name": name or chat.get("username") or "",
+                                 "username": chat.get("username") or ""}
     return list(seen.values())
 
 

@@ -15,7 +15,7 @@
         ctx.mount.innerHTML = `
             <div class="rc-pagehead">
                 <div class="rc-eyebrow"><i class="fa-solid fa-users"></i> ${R.t('settings.sv.eyebrow')}</div>
-                <h1 class="rc-pagehead__title">${R.t('settings.sv.title')}</h1>
+                <h1 class="rc-pagehead__title">${R.t('settings.sv.title')} <span class="rc-pagehead__count rc-mono" id="rcSpkCount"></span></h1>
                 <p class="rc-pagehead__lede">${R.t('settings.sv.lede')}</p>
             </div>
             <div class="rc-toolbar">
@@ -46,6 +46,8 @@
     function renderList(ctx) {
         const box = ctx.mount.querySelector('#rcSpkList');
         const sp = state.speakers || [];
+        const countEl = ctx.mount.querySelector('#rcSpkCount');
+        if (countEl) countEl.textContent = R.i18n.num(sp.length);
         if (!sp.length) {
             box.innerHTML = UI.empty(R.t('settings.sv.empty'), R.t('settings.sv.emptyHint'), 'fa-users');
             updateMergeBar(ctx);
@@ -59,7 +61,7 @@
     function rowHTML(s) {
         const color = s.color || 'var(--rc-ink-3)';
         const checkbox = state.merge
-            ? `<input type="checkbox" class="rc-spk__chk" data-chk="${s.id}"${s.is_self ? ` disabled title="${R.t('settings.sv.selfNoMerge')}"` : ''}${state.selected.has(s.id) ? ' checked' : ''}>`
+            ? `<input type="checkbox" class="rc-spk__chk" data-chk="${s.id}"${s.is_self ? ` title="${R.t('settings.sv.selfKeepOnly')}"` : ''}${state.selected.has(s.id) ? ' checked' : ''}>`
             : '';
         const stats = [
             R.t('settings.sv.recs', { n: s.transcripts_count || 0 }),
@@ -183,10 +185,15 @@
             bar.innerHTML = `<div class="rc-mergebar"><i class="fa-solid fa-circle-info"></i> ${R.t('settings.sv.mergeHint')}</div>`;
             return;
         }
-        const keep = sel.slice().sort((a, b) => (b.usage_count || 0) - (a.usage_count || 0))[0];
+        // "Ви" (is_self) is the system speaker the mic channel maps to: the
+        // server refuses to merge it away, but others may be merged into it.
+        // So when it is selected it is the only possible keeper.
+        const self = sel.find(s => s.is_self);
+        const keep = self || sel.slice().sort((a, b) => (b.usage_count || 0) - (a.usage_count || 0))[0];
+        const keepOpts = self ? [self] : sel;
         bar.innerHTML = `<div class="rc-mergebar">
             <span>${R.t('settings.sv.mergeKeep', { n: '<b>' + sel.length + '</b>' })}</span>
-            <select class="rc-select rc-select--sm" id="rcMergeKeep">${sel.map(s => `<option value="${s.id}"${s.id === keep.id ? ' selected' : ''}>${U.esc(s.name)}</option>`).join('')}</select>
+            <select class="rc-select rc-select--sm" id="rcMergeKeep"${self ? ` disabled title="${R.t('settings.sv.selfKeepOnly')}"` : ''}>${keepOpts.map(s => `<option value="${s.id}"${s.id === keep.id ? ' selected' : ''}>${U.esc(s.name)}</option>`).join('')}</select>
             <button class="rc-btn rc-btn--primary rc-btn--sm" id="rcMergeGo"><i class="fa-solid fa-code-merge"></i> ${R.t('settings.sv.merge')}</button>
             <button class="rc-btn rc-btn--sm" id="rcMergeCancel">${R.t('settings.sv.clear')}</button>
         </div>`;

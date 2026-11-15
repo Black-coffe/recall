@@ -15,6 +15,15 @@ def _ui_lang_auto(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_owner_api_key(monkeypatch):
+    """No test sees the owner's ANTHROPIC_API_KEY. `import config` runs load_dotenv(.env) once at
+    module level, so it is imported first and the key is dropped after; otherwise any test importing
+    app.py/config leaks it and queued enrichment jobs call the live API. Tests needing a key set one."""
+    import config  # noqa: F401 - trigger the one-time .env load before the key is removed
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _memory_keyring():
     """In-memory keyring: no test touches the real OS credential store."""
     import keyring

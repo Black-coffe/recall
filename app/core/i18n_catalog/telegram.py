@@ -424,4 +424,180 @@ MESSAGES: dict = {
         "uk": "дірок немає (або чат порожній — тоді це backfill)",
         "en": "no gaps (or the chat is empty, in which case this is a backfill)",
     },
+    "telegram.deck.open": {
+        "uk": "Відкрити",
+        "en": "Open",
+    },
+    "telegram.deck.show": {
+        "uk": "Показати картки",
+        "en": "Show cards",
+    },
+    "telegram.deck.title": {
+        "uk": "🗂 Колода задач",
+        "en": "🗂 Task deck",
+    },
+    "telegram.deck.counts": {
+        "uk": "{total} карток: {parts}",
+        "en": "{total} cards: {parts}",
+    },
+    "telegram.deck.part.proposal": {
+        "uk": "{n} нових",
+        "en": "{n} new",
+    },
+    "telegram.deck.part.overdue": {
+        "uk": "{n} прострочених",
+        "en": "{n} overdue",
+    },
+    "telegram.deck.part.stuck": {
+        "uk": "{n} застряглих",
+        "en": "{n} stuck",
+    },
+    "telegram.deck.queued": {
+        "uk": "ще {queued} у черзі",
+        "en": "{queued} more in the queue",
+    },
+    "telegram.deck.kind.proposal": {
+        "uk": "🆕 Нова пропозиція",
+        "en": "🆕 New proposal",
+    },
+    "telegram.deck.kind.overdue": {
+        "uk": "🔴 Прострочена",
+        "en": "🔴 Overdue",
+    },
+    "telegram.deck.kind.stuck": {
+        "uk": "⏳ Застрягла",
+        "en": "⏳ Stuck",
+    },
+    "telegram.deck.setup.no_bot": {
+        "uk": "Крок 1: підключіть бота Telegram у налаштуваннях Recall, щоб відкривати картки кнопкою.",
+        "en": "Step 1: connect the Telegram bot in Recall settings to open cards with a button.",
+    },
+    "telegram.deck.setup.group_chat": {
+        "uk": "Крок 1: бот має писати в особистий чат, а не в групу.",
+        "en": "Step 1: the bot must write to a private chat, not a group.",
+    },
+    "telegram.deck.setup.no_public_url": {
+        "uk": "Крок 2: вкажіть публічну HTTPS-адресу Recall у налаштуваннях.",
+        "en": "Step 2: set the public HTTPS address of Recall in settings.",
+    },
+    "telegram.deck.setup.not_https": {
+        "uk": "Крок 2: адреса Recall має починатися з https://.",
+        "en": "Step 2: the Recall address must start with https://.",
+    },
+    "telegram.deck.setup.local_address": {
+        "uk": "Крок 2: адреса Recall має бути доступна з телефона, не локальна.",
+        "en": "Step 2: the Recall address must be reachable from the phone, not local.",
+    },
+    "telegram.deck.setup.unreachable": {
+        "uk": "Крок 3: адреса Recall не відповідає з цього ПК, перевірте її.",
+        "en": "Step 3: the Recall address does not answer from this PC, check it.",
+    },
+    "telegram.deck.btn.approve": {
+        "uk": "✅ Взяти",
+        "en": "✅ Take",
+    },
+    "telegram.deck.btn.reject": {
+        "uk": "❌ Відхилити",
+        "en": "❌ Reject",
+    },
+    "telegram.deck.btn.postpone": {
+        "uk": "⏭ Відкласти",
+        "en": "⏭ Postpone",
+    },
+    "telegram.deck.btn.skip": {
+        "uk": "➡ Пропустити",
+        "en": "➡ Skip",
+    },
+    "telegram.deck.btn.done": {
+        "uk": "✅ Виконано",
+        "en": "✅ Done",
+    },
+    "telegram.deck.btn.drop": {
+        "uk": "🚫 Зняти",
+        "en": "🚫 Drop",
+    },
+    "telegram.deck.btn.undo": {
+        "uk": "↩ Скасувати",
+        "en": "↩ Undo",
+    },
+    "telegram.deck.btn.day1": {
+        "uk": "Завтра",
+        "en": "Tomorrow",
+    },
+    "telegram.deck.btn.day7": {
+        "uk": "+ тиждень",
+        "en": "+ week",
+    },
+    "telegram.deck.btn.day30": {
+        "uk": "+ місяць",
+        "en": "+ month",
+    },
+    "telegram.deck.btn.back": {
+        "uk": "↩ Назад",
+        "en": "↩ Back",
+    },
+    "telegram.deck.btn.more": {
+        "uk": "➕ Ще {n}",
+        "en": "➕ {n} more",
+    },
+    "telegram.deck.reply.skip": {
+        "uk": "Пропущено",
+        "en": "Skipped",
+    },
+    "telegram.deck.reply.postponed": {
+        "uk": "Відкладено",
+        "en": "Postponed",
+    },
+    "telegram.deck.end": {
+        "uk": "✅ Колоду пройдено ({total}): {parts}",
+        "en": "✅ Deck finished ({total}): {parts}",
+    },
+    "telegram.deck.endPart.approve": {
+        "uk": "взято {n}",
+        "en": "taken {n}",
+    },
+    "telegram.deck.endPart.reject": {
+        "uk": "відхилено {n}",
+        "en": "rejected {n}",
+    },
+    "telegram.deck.endPart.postpone": {
+        "uk": "відкладено {n}",
+        "en": "postponed {n}",
+    },
+    "telegram.deck.endPart.done": {
+        "uk": "виконано {n}",
+        "en": "done {n}",
+    },
+    "telegram.deck.endPart.cancelled": {
+        "uk": "знято {n}",
+        "en": "dropped {n}",
+    },
+    "telegram.deck.endPart.skip": {
+        "uk": "пропущено {n}",
+        "en": "skipped {n}",
+    },
+    "telegram.deck.stale": {
+        "uk": "Колода за {day} уже закрита, відкрийте сьогоднішню.",
+        "en": "The deck of {day} is closed, open the current one.",
+    },
+    "telegram.deck.done": {
+        "uk": "Картка вже вирішена",
+        "en": "The card is already decided",
+    },
+    "telegram.deck.empty": {
+        "uk": "На сьогодні карток немає.",
+        "en": "No cards for today.",
+    },
+    "telegram.deck.hiddenCard": {
+        "uk": "🔒 Картку приховано приватністю",
+        "en": "🔒 Card hidden by privacy",
+    },
+    "telegram.deck.tasksLink": {
+        "uk": "Усі задачі →",
+        "en": "All tasks →",
+    },
+    "telegram.deck.noUndo": {
+        "uk": "Нічого скасовувати",
+        "en": "Nothing to undo",
+    },
 }

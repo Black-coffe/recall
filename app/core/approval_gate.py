@@ -55,8 +55,12 @@ D_ACTIONS = ("transcript_delete", "transcript_bulk_delete", "taxonomy_delete", "
              "telegram_enable_chat",
              # k6-calendar-ics
              "calendar_disconnect",
+             # google-workspace-connect-06
+             "google_disconnect",
              # mcp-recording-live
-             "recording_stop", "recording_cancel_own")
+             "recording_stop", "recording_cancel_own",
+             # watched-folders-04
+             "watched_folder_add", "watched_folder_remove")
 # mcp-recording-live: the only D actions a non-``ui`` caller may run during a recording (still
 # through the dialog, the ceilings, the one-at-a-time rule and the audit).
 RECORDING_ALLOWED_ACTIONS = frozenset({"recording_stop", "recording_cancel_own"})
@@ -87,6 +91,11 @@ _D_ROUTES: dict[str, str] = {
     "telegram.tg_enable_chat": "telegram_enable_chat",
     # k6-calendar-ics: drops the keyring entry, the events and the recording bindings
     "settings_api.disconnect_calendar": "calendar_disconnect",
+    # google-workspace-connect-06: drops and revokes the token, turns off labels, calendar and Drive
+    "settings_api.disconnect_google": "google_disconnect",
+    # watched-folders-04: a watched folder feeds the archive continuously; removing stops it
+    "settings_api.add_watch_folder": "watched_folder_add",
+    "settings_api.remove_watch_folder": "watched_folder_remove",
 }
 
 

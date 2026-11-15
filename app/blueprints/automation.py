@@ -149,7 +149,8 @@ def _pipes_section(db_path: str, now: datetime) -> dict:
 def _pollers_section() -> dict:
     ext = current_app.extensions
     return {'scheduler': 'pipe_scheduler' in ext, 'brief_buttons': 'brief_buttons' in ext,
-            'mail': 'mail_poller' in ext, 'calendar': 'calendar_poller' in ext}
+            'mail': 'mail_poller' in ext, 'calendar': 'calendar_poller' in ext,
+            'drive': 'drive_poller' in ext, 'watch': 'watch_poller' in ext}
 
 
 def _telegram_section(db_path: str) -> dict:

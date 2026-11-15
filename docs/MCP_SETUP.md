@@ -2,10 +2,10 @@
 
 A local MCP server (`mcp_server.py`) that gives Claude Code / Claude Desktop control of Recall.
 A separate process that reuses the `app.services.*` services and the existing HTTP endpoints,
-with no logic duplication. **98 MCP tools (59 read-only + 39 write)**: the write tools are
+with no logic duplication. **100 MCP tools (60 read-only + 40 write)**: the write tools are
 `mailbox`, `settings`, `video_analyze`, `retranscribe` and `activate_transcript_version`, plus four destructive ones that run only after the owner
 presses «Yes» in a native Windows dialog raised by Recall (`mailbox_backfill`, `mailbox_label_enrich`,
-`mailbox_disconnect`, `settings_remove_anthropic_key`); archive organisation adds six more writes (`task`, `bookmark`, `comment`, `taxonomy`, `speaker`, `transcript`) and six destructive tools behind the same dialog (`taxonomy_delete`, `taxonomy_merge`, `speaker_merge`, `speaker_delete`, `transcript_delete`, `enrich_backfill`); everything an agent writes is marked `source: mcp`; `system_status` and `transcript_suggest_meta` are reads. The pre-meeting brief and the live catch-up add two reads (`get_meeting_brief`, `live_missed`); `live_missed` sends the window to Claude, so it is open-world. The intake pipeline adds two reads (`get_youtube_info`, `list_audio_library`), eight writes (`transcribe`, `document_ingest`, `audio_download`, `audio_item`, `job_cancel`, `transcript_ai`, `models`, `system_diagnostics`) and two destructive tools (`document_import_folder`, `document_reparse`). Telegram and automation add three reads (`telegram_chats`, `telegram_repair_preview`, `automation_status`), two writes (`telegram`, `pipes`) and two destructive tools (`telegram_enable_chat`, `telegram_backfill`). The owner's decision to move MCP from read-first to
+`mailbox_disconnect`, `settings_remove_anthropic_key`); archive organisation adds six more writes (`task`, `bookmark`, `comment`, `taxonomy`, `speaker`, `transcript`) and six destructive tools behind the same dialog (`taxonomy_delete`, `taxonomy_merge`, `speaker_merge`, `speaker_delete`, `transcript_delete`, `enrich_backfill`); everything an agent writes is marked `source: mcp`; `system_status` and `transcript_suggest_meta` are reads. The pre-meeting brief and the live catch-up add two reads (`get_meeting_brief`, `live_missed`); `live_missed` sends the window to Claude, so it is open-world. The intake pipeline adds two reads (`get_youtube_info`, `list_audio_library`), eight writes (`transcribe`, `document_ingest`, `audio_download`, `audio_item`, `job_cancel`, `transcript_ai`, `models`, `system_diagnostics`) and two destructive tools (`document_import_folder`, `document_reparse`). Telegram and automation add three reads (`telegram_chats`, `telegram_repair_preview`, `automation_status`), two writes (`telegram`, `pipes`) and two destructive tools (`telegram_enable_chat`, `telegram_backfill`). Watched folders add one read (`list_watched_folders`) and one destructive tool behind the dialog (`watched_folder`, add or remove). The owner's decision to move MCP from read-first to
 full control is [ADR-042](adr/042-mcp-full-control-supersedes-read-first.md); `recall://about`
 reports the live count and the write list of the running profile.
 
@@ -47,7 +47,8 @@ and make no HTTP calls. The MCP process never writes SQLite.
 `transcript_delete`, `enrich_backfill`, `get_youtube_info`, `list_audio_library`, `audio_download`,
 `audio_item`, `transcribe`, `document_ingest`, `job_cancel`, `transcript_ai`, `models`,
 `system_diagnostics`, `document_import_folder`, `document_reparse`, `telegram_chats`, `telegram`,
-`telegram_enable_chat`, `telegram_repair_preview`, `telegram_backfill`, `automation_status`, `pipes`.
+`telegram_enable_chat`, `telegram_repair_preview`, `telegram_backfill`, `automation_status`, `pipes`,
+`list_watched_folders`, `watched_folder`.
 All of them call `_api()`/`_sse_collect()` against `http://127.0.0.1:5050`. The reason is
 deliberate: `search_archive`/`ask_archive` do not pull e5/torch into the stdio process (the warm
 model already lives in `app.py` memory), the live tools read the state of running

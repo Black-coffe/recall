@@ -21,6 +21,9 @@ journal ``tg_chat_events``). A press is accepted only from the chat ``TELEGRAM_B
                             (``commitments.undo_action``) or a chat journal event
                             (``telegram_chats.undo_event``)
     ``x``                — nothing (the caption after an action)
+    ``k:<YYYYMMDD>:<id>:<a>`` — the chat deck (no HTTPS for the Mini App), ``a`` in
+                            ap|rj|pp|p1|p7|p30|sk|dn|cx|un|st|mr; decided through ``task_deck``;
+                            ``mr`` (id 0) appends the next batch to today's deck
 """
 from __future__ import annotations
 
@@ -28,10 +31,11 @@ import json
 import logging
 import threading
 from collections import OrderedDict
+from datetime import date, datetime
 from typing import Optional
 
 from app.core.i18n import server_lang, tr
-from app.services import commitments, tg_bot
+from app.services import commitments, task_deck, tg_bot
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +121,157 @@ def keyboard(item_ids: list[int], undo_items: Optional[list[dict]] = None, *,
     return {"inline_keyboard": rows} if rows else None
 
 
+# ------------------------------------------------------------------ chat deck
+
+#: ``k:`` action letters -> ``task_deck`` actions.
+_DECK_ACTIONS = {"ap": "approve", "rj": "reject", "p1": "postpone:1", "p7": "postpone:7",
+                 "p30": "postpone:30", "sk": "skip", "dn": "done", "cx": "cancelled"}
+_DECK_LABELS = {"ap": "approve", "rj": "reject", "dn": "done", "cx": "drop", "sk": "skip",
+                "pp": "postpone", "un": "undo", "p1": "day1", "p7": "day7", "p30": "day30",
+                "st": "back"}
+
+
+def _d(key: str, lang: Optional[str] = None, **vars) -> str:
+    return tr("telegram.deck." + key, lang=lang or server_lang(), **vars)
+
+
+def _kdata(day: str, item_id: int, a: str) -> str:
+    return f"k:{day}:{item_id}:{a}"
+
+
+def _kbtn(day: str, item_id: int, a: str, lang: Optional[str] = None) -> dict:
+    return _btn(_d("btn." + _DECK_LABELS[a], lang), _kdata(day, item_id, a))
+
+
+def open_keyboard(url: str) -> dict:
+    """One ``web_app`` button that opens the Mini App."""
+    return {"inline_keyboard": [[{"text": _d("open"), "web_app": {"url": url}}]]}
+
+
+def show_keyboard(day: str) -> dict:
+    """Fallback for the digests: one button that sends the deck card to the chat."""
+    return {"inline_keyboard": [[_btn(_d("show"), _kdata(day, 0, "st"))]]}
+
+
+def deck_keyboard(day: str, card: dict, *, undo_id: Optional[int] = None) -> dict:
+    """Take / reject (proposal) or done / drop (live task), postpone, skip, and undo of the
+    last decision."""
+    iid = int(card["item_id"])
+    first = ("ap", "rj") if card["kind"] == "proposal" else ("dn", "cx")
+    rows = [[_kbtn(day, iid, a) for a in first], [_kbtn(day, iid, a) for a in ("pp", "sk")]]
+    if undo_id:
+        rows.append([_kbtn(day, int(undo_id), "un")])
+    return {"inline_keyboard": rows}
+
+
+def postpone_deck_keyboard(day: str, item_id: int) -> dict:
+    return {"inline_keyboard": [[_kbtn(day, item_id, a) for a in ("p1", "p7", "p30")],
+                                [_kbtn(day, item_id, "st")]]}
+
+
+def end_deck_keyboard(day: str, more: int, *, undo_id: Optional[int] = None) -> Optional[dict]:
+    """The end of the deck: «more N» when the queue holds cards, undo in its own row."""
+    rows = []
+    if more > 0:
+        rows.append([_btn(_d("btn.more", n=more), _kdata(day, 0, "mr"))])
+    if undo_id:
+        rows.append([_kbtn(day, int(undo_id), "un")])
+    return {"inline_keyboard": rows} if rows else None
+
+
+def hidden_deck_keyboard(day: str, item_id: int) -> dict:
+    return {"inline_keyboard": [[_kbtn(day, int(item_id), "sk")]]}
+
+
+def _today() -> date:
+    return date.today()
+
+
+def _edit_message(msg: dict, text: str, markup: Optional[dict], transport) -> bool:
+    params = {"chat_id": msg["chat"]["id"], "message_id": msg.get("message_id"), "text": text,
+              "parse_mode": "HTML", "disable_web_page_preview": "true"}
+    if markup:
+        params["reply_markup"] = json.dumps(markup, ensure_ascii=False)
+    try:
+        tg_bot._call("editMessageText", params, transport=transport)
+    except tg_bot.BotError as e:
+        logger.warning("Chat deck: message not edited (%s)", e)
+        return False
+    return True
+
+
+def _deck_view(db_path: str, d: date, *, undo_id: Optional[int] = None,
+               extend: bool = False) -> tuple:
+    """-> (text, markup, card id on screen | None) of the deck at its current position; a card
+    a stop word reaches is replaced by a one-line notice with a skip button. ``extend`` first
+    appends the next batch (``task_deck.extend``)."""
+    from app.services import pipes_cards
+    deck = (task_deck.extend if extend else task_deck.build_deck)(db_path, today=d)
+    text, markup, seen, leaked = pipes_cards.deck_message(deck, undo_id=undo_id)
+    if leaked:
+        day = d.strftime("%Y%m%d")
+        card = deck["cards"][deck["position"]]
+        return _d("hiddenCard"), hidden_deck_keyboard(day, card["item_id"]), None
+    return text, markup, seen
+
+
+def _handle_deck(cq: dict, parts: list, actor: str, lang: str, db_path: str, transport) -> str:
+    msg = cq.get("message") or {}
+    reply = ""
+    try:
+        day, iid, a = parts[1], int(parts[2]), parts[3]
+        d = datetime.strptime(day, "%Y%m%d").date()
+        if d != _today():
+            reply = _d("stale", lang, day=d.isoformat())
+        elif a == "st" and iid == 0:
+            text, markup, seen = _deck_view(db_path, d)
+            if seen is None and markup is None:
+                reply = _d("empty", lang)
+            try:
+                tg_bot.send(text, reply_markup=markup, transport=transport)
+            except tg_bot.BotError as e:
+                logger.warning("Chat deck: card not sent (%s)", e)
+            else:
+                if seen is not None:
+                    task_deck.mark_seen(db_path, seen, source="bot", today=d)
+        elif a == "mr" and iid == 0:
+            text, markup, seen = _deck_view(db_path, d, extend=True)
+            if seen is None and not (markup and any(
+                    b.get("callback_data", "").endswith(":sk")
+                    for row in markup["inline_keyboard"] for b in row)):
+                reply = _d("empty", lang)
+            elif _edit_message(msg, text, markup, transport) and seen is not None:
+                task_deck.mark_seen(db_path, seen, source="bot", today=d)
+        elif a in ("st", "pp", "un") or a in _DECK_ACTIONS:
+            undo_id = None
+            if a == "pp":
+                text, markup, seen = _deck_view(db_path, d)
+                markup = postpone_deck_keyboard(day, iid)
+            else:
+                if a == "un":
+                    task_deck.undo(db_path, iid, source="bot", actor=actor, today=d)
+                    reply = _t("undone", lang)
+                elif a in _DECK_ACTIONS:
+                    task_deck.act(db_path, iid, _DECK_ACTIONS[a], source="bot", actor=actor,
+                                  today=d)
+                    undo_id = iid
+                    reply = (_d("reply.skip", lang) if a == "sk" else
+                             _d("reply.postponed", lang) if a.startswith("p") else
+                             _done_label(_DECK_ACTIONS[a], lang) or _t("ok", lang))
+                text, markup, seen = _deck_view(db_path, d, undo_id=undo_id)
+            if _edit_message(msg, text, markup, transport) and seen is not None:
+                task_deck.mark_seen(db_path, seen, source="bot", today=d)
+        else:
+            reply = _t("unknown", lang)
+    except LookupError:
+        reply = _t("unknown", lang)
+    except ValueError as e:
+        reply = _t("undo.notLast", lang) if str(e) == "not_last" else _d("done", lang)
+        logger.info("Chat deck: %s - %s", cq.get("data"), e)
+    _answer(cq, reply, transport)
+    return reply
+
+
 # ------------------------------------------------------------------ press
 
 class _UndoRefused(ValueError):
@@ -154,6 +309,8 @@ def handle(cq: dict, *, db_path: str, transport=None) -> Optional[str]:
     actor = f"tg:{sender.get('id')}" + (f" @{sender['username']}" if sender.get("username") else "")
     parts = data.split(":", 3)
     kind = parts[0]
+    if kind == "k" and len(parts) == 4:
+        return _handle_deck(cq, parts, actor, lang, db_path, transport)
     new_row: Optional[list[dict]] = None
     reply = ""
     try:

@@ -158,6 +158,94 @@ def filter_chats(rows: list, *, db_path: str, key_id: str = 'chat_id', key_title
     return kept
 
 
+def bound_tids(db_path: str, event_ids: Iterable[int]) -> dict:
+    """Calendar event id -> the lowest live transcription bound to it. DB failure -> PrivacyError."""
+    ids = sorted({int(i) for i in event_ids if i is not None})
+    out: dict = {}
+    if not ids:
+        return out
+    try:
+        with get_db_connection(db_path) as conn:
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                for r in conn.execute(
+                        "SELECT calendar_event_id, MIN(id) FROM transcriptions WHERE deleted_at IS NULL "
+                        f"AND calendar_event_id IN ({','.join('?' * len(part))}) GROUP BY calendar_event_id",
+                        part):
+                    out[r[0]] = r[1]
+    except Exception as e:  # noqa: BLE001 - any check failure = hide
+        logger.warning("privacy: event bindings not verified (%s)", e)
+        raise PrivacyError(str(e)) from e
+    return out
+
+
+def filter_events(events: list, *, db_path: str, key_id: str = 'id',
+                  key_title: str = 'title') -> tuple[list, int]:
+    """Calendar events a filtered caller may see -> (kept, hidden). An event is dropped when the
+    record bound to it lies in a private direction or its title has a stop word. Each kept row is a
+    copy carrying ``transcription_id`` = the bound record (or None). Failure -> ``PrivacyError``."""
+    if not events:
+        return [], 0
+    words = stop_words()
+    bound = bound_tids(db_path, [e.get(key_id) for e in events])
+    private = private_tids(db_path, bound.values())
+    kept = []
+    for e in events:
+        tid = bound.get(e.get(key_id))
+        if (tid is not None and tid in private) or has_stop_word(e.get(key_title), words):
+            continue
+        kept.append({**e, 'transcription_id': tid})
+    return kept, len(events) - len(kept)
+
+
+def filter_records(rows: list, *, db_path: str, key_tid: str = 'transcription_id',
+                   text_keys: tuple = ('title',)) -> tuple[list, int]:
+    """Archive records a filtered caller may see -> (kept, hidden): not in a private direction and
+    no stop word in any of ``text_keys``. Failure -> ``PrivacyError``."""
+    if not rows:
+        return [], 0
+    words = stop_words()
+    private = private_tids(db_path, [r.get(key_tid) for r in rows])
+    kept = [r for r in rows if r.get(key_tid) not in private
+            and not any(has_stop_word(r.get(k), words) for k in text_keys)]
+    return kept, len(rows) - len(kept)
+
+
+def filter_day(digest: dict, *, db_path: str) -> dict:
+    """The Home day digest through the MCP rules: timeline events (``filter_events``), recordings
+    and letters (``filter_records``), Telegram chats (``filter_chats``). Writes each section's
+    ``hidden`` and recounts the totals from what is kept; ``category_id``/``username`` of the chat
+    rows are dropped. Failure -> ``PrivacyError`` (the caller withholds the whole digest)."""
+    stop_words()   # an unreadable list withholds even an empty day
+    out = dict(digest)
+    timeline = digest.get('timeline') or []
+    kept_events, hidden_events = filter_events(
+        [r for r in timeline if r.get('kind') == 'event'], db_path=db_path)
+    kept_recs, hidden_recs = filter_records(
+        [r for r in timeline if r.get('kind') == 'recording'], db_path=db_path)
+    by_event = {e['id']: e for e in kept_events}
+    rec_ids = {id(r) for r in kept_recs}
+    out['timeline'] = [by_event[r['id']] if r.get('kind') == 'event' else r for r in timeline
+                       if (r.get('kind') == 'event' and r.get('id') in by_event) or id(r) in rec_ids]
+    out['calendar'] = {**digest.get('calendar', {}), 'hidden': hidden_events + hidden_recs}
+
+    tg = dict(digest.get('telegram') or {})
+    chats = tg.get('top') or []
+    kept_chats = filter_chats(chats, db_path=db_path) if chats else []
+    tg['top'] = [{k: v for k, v in c.items() if k not in ('category_id', 'username')} for c in kept_chats]
+    tg['hidden'] = len(chats) - len(kept_chats)
+    tg['messages'] = sum(c.get('count', 0) for c in kept_chats)
+    tg['chats'] = len(kept_chats)
+    out['telegram'] = tg
+
+    mail = dict(digest.get('mail') or {})
+    kept_mail, hidden_mail = filter_records(mail.get('items') or [], db_path=db_path,
+                                            text_keys=('title', 'sender'))
+    mail['items'], mail['hidden'], mail['count'] = kept_mail, hidden_mail, len(kept_mail)
+    out['mail'] = mail
+    return out
+
+
 def screen_chunk_allowed(chunk: dict, private: set, words: list[str], mode: str) -> bool:
     """May a chunk from on-screen text (speaker='екран') be given out via MCP?
     Other chunks are not affected by the filter."""

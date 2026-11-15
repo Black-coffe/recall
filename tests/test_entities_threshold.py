@@ -66,3 +66,20 @@ def test_search_reveals_rare(client):
 def test_type_filter_with_threshold(client):
     r = client.get("/api/memory/entities?type=topic")
     assert _names(r) == {"Бюджет"}  # «Випадкова Тема» (1 meeting) is hidden
+
+
+def test_type_counts_ignore_type_filter_but_keep_threshold(client):
+    # Chips show per-type counts of the significant entities, whichever
+    # type chip is active.
+    for url in ("/api/memory/entities", "/api/memory/entities?type=topic"):
+        data = client.get(url).get_json()
+        assert data["type_counts"] == {"person": 1, "topic": 1}
+    data = client.get("/api/memory/entities?min_meetings=1").get_json()
+    assert data["type_counts"] == {"person": 2, "topic": 2}
+
+
+def test_type_counts_all_include_one_off_entities(client):
+    for url in ("/api/memory/entities", "/api/memory/entities?type=person"):
+        data = client.get(url).get_json()
+        assert data["type_counts"] == {"person": 1, "topic": 1}
+        assert data["type_counts_all"] == {"person": 2, "topic": 2}

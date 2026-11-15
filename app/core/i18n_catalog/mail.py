@@ -84,6 +84,26 @@ MESSAGES: dict = {
         "uk": "Глибина догрузки — ціле число місяців від 13 до 120.",
         "en": "The backfill depth is a whole number of months from 13 to 120.",
     },
+    "mail.err.googleReauth": {
+        "uk": "Google більше не приймає вхід цього облікового запису. Підключіть його знову в Налаштуваннях → Google.",
+        "en": "Google no longer accepts this account's sign-in. Connect it again in Settings → Google.",
+    },
+    "mail.err.googleNotConfigured": {
+        "uk": "OAuth-клієнт Google не налаштований. Підключіть Google в Налаштуваннях → Google.",
+        "en": "The Google OAuth client is not set up. Connect Google in Settings → Google.",
+    },
+    "mail.err.googleApi": {
+        "uk": "Gmail API відповів помилкою. Спробуйте пізніше.",
+        "en": "The Gmail API returned an error. Try again later.",
+    },
+    "mail.err.googleRateLimited": {
+        "uk": "Google тимчасово обмежив запити. Спробуйте за кілька хвилин.",
+        "en": "Google is rate-limiting requests. Try again in a few minutes.",
+    },
+    "mail.err.googleDeleteGated": {
+        "uk": "Обліковий запис Google відключається лише з підтвердженням у вікні Windows: {route}.",
+        "en": "A Google account is disconnected only with the Windows confirmation: {route}.",
+    },
     "mail.disconnect.recovery": {
         "uk": "Пароль видалено, папки вимкнено. Після повторного підключення папки самі не ввімкнуться: "
               "увімкніть ті, що в disabled_label_ids.",

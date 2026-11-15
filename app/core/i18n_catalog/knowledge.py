@@ -104,6 +104,10 @@ MESSAGES: dict = {
         "uk": 'Порожній запит',
         "en": 'Empty query',
     },
+    'knowledge.memory.err.bad_exclude': {
+        "uk": 'exclude: очікується до 500 цілих id чанків через кому',
+        "en": 'exclude: expected up to 500 integer chunk ids, comma-separated',
+    },
     'knowledge.memory.err.no_api_key': {
         "uk": 'ANTHROPIC_API_KEY не налаштовано',
         "en": 'ANTHROPIC_API_KEY is not configured',

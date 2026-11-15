@@ -17,8 +17,9 @@ is USEFUL, not merely relevant:
 Returns ranked chunks with provenance (transcript, title, date, speaker, timecode)
 -- the basis for both /api/memory/search and the "Ask the archive" RAG chat.
 
-Vector search is brute-force numpy (loads all embeddings into memory). For the
-current scale (thousands of chunks) that is <100ms. If needed later -- sqlite-vec.
+Vector search is brute-force numpy over a resident matrix (`_VectorCache`): the
+vectors are decoded once per process and epoch, a call only asks SQL which chunk ids
+its filters allow. An ANN index (sqlite-vec) waits for measured latency, ROADMAP N18.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from typing import Optional
@@ -231,6 +233,133 @@ def _scope_sql(scope_tids: Optional[list[int]]) -> tuple[str, list]:
     return f" AND ch.transcription_id IN ({ph})", list(scope_tids)
 
 
+class _VectorCache:
+    """The current-epoch embedding matrix, resident in the process.
+
+    Measured on the live archive (2026-11-11, many chunks): decoding every BLOB per
+    call cost ~200 ms and the record filter another ~250 ms, against ~10 ms of cosine;
+    query rewrite repeats the call up to four times per question.
+
+    Correctness rests on two facts: `chunks.id` is AUTOINCREMENT and a chunk's
+    embedding is never updated in place (a re-embed deletes and re-inserts), so a
+    cached id->vector pair never goes stale; dead rows stay in the matrix but are never
+    scored, because only the ids SQL allows are. The allowed-id list per filter is
+    memoized until any other connection commits (`PRAGMA data_version` on a private
+    read connection). An epoch or dimension change drops everything.
+    """
+
+    _MEMO_MAX = 64
+    _FETCH_BATCH = 900  # below SQLite's default host-parameter limit
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._clear(None)
+
+    def _clear(self, key):
+        self._key = key
+        self._ids = np.empty(0, dtype=np.int64)
+        self._mat = np.empty((0, embeddings.EMBED_DIM), dtype=np.float32)
+        self._n = 0
+        self._pos: dict[int, int] = {}
+        self._novec: set[int] = set()
+        self._memo: dict = {}
+        self._dv = None
+        watch = getattr(self, "_watch", None)
+        if watch is not None:
+            try:
+                watch.close()
+            except sqlite3.Error:
+                logger.debug("[retrieval] closing the cache watch connection failed",
+                             exc_info=True)
+        self._watch = None
+
+    def reset(self):
+        with self._lock:
+            self._clear(None)
+
+    def _data_changed(self, db_path: str) -> bool:
+        if self._watch is None:
+            self._watch = sqlite3.connect(db_path, check_same_thread=False)
+            self._dv = self._watch.execute("PRAGMA data_version").fetchone()[0]
+            return False
+        dv = self._watch.execute("PRAGMA data_version").fetchone()[0]
+        changed, self._dv = dv != self._dv, dv
+        return changed
+
+    def _append(self, db_path: str, new_ids: list[int]):
+        dim = embeddings.EMBED_DIM
+        need = self._n + len(new_ids)
+        if need > self._mat.shape[0]:
+            cap = max(need, 2 * self._mat.shape[0], 1024)
+            mat = np.empty((cap, dim), dtype=np.float32)
+            mat[:self._n] = self._mat[:self._n]
+            ids = np.empty(cap, dtype=np.int64)
+            ids[:self._n] = self._ids[:self._n]
+            self._mat, self._ids = mat, ids
+        seen = set()
+        with get_db_connection(db_path) as conn:
+            for i in range(0, len(new_ids), self._FETCH_BATCH):
+                batch = new_ids[i:i + self._FETCH_BATCH]
+                ph = ",".join("?" * len(batch))
+                for r in conn.execute(
+                        f"SELECT id, embedding FROM chunks WHERE id IN ({ph}) "
+                        "AND embedding IS NOT NULL", batch):
+                    cid = r["id"]
+                    seen.add(cid)
+                    vec = embeddings.blob_to_vec(r["embedding"])
+                    if vec.shape[0] != dim:
+                        # The epoch filter should already have narrowed the rows to the
+                        # current pair -- a mismatch means a corrupted BLOB or a
+                        # version/dim desync; never skip it silently.
+                        logger.error(
+                            "[retrieval] chunk id=%s: vector size %d != EMBED_DIM=%d "
+                            "(model/version %s) -- skipping", cid, vec.shape[0], dim,
+                            embeddings.EMBED_MODEL)
+                        self._novec.add(cid)
+                        continue
+                    self._mat[self._n] = vec
+                    self._ids[self._n] = cid
+                    self._pos[cid] = self._n
+                    self._n += 1
+        self._novec.update(c for c in new_ids if c not in seen)
+
+    def rows_for(self, db_path: str, sql: str, params: list):
+        """(ids, matrix, row indices) for the chunk ids `sql` returns, in SQL order.
+
+        The returned arrays are safe to read outside the lock: appends only write
+        rows past the indices handed out, and a growth replaces the arrays.
+        """
+        key = (os.path.abspath(db_path), embeddings.EMBED_MODEL,
+               embeddings.EMBED_VERSION, embeddings.EMBED_DIM)
+        memo_key = (sql, tuple(params))
+        with self._lock:
+            if key != self._key:
+                self._clear(key)
+            if self._data_changed(db_path):
+                self._memo.clear()
+            rows = self._memo.get(memo_key)
+            if rows is None:
+                with get_db_connection(db_path) as conn:
+                    allowed = [r[0] for r in conn.execute(sql, params)]
+                new = [c for c in allowed if c not in self._pos and c not in self._novec]
+                if new:
+                    self._append(db_path, new)
+                pos = self._pos
+                rows = np.fromiter((pos[c] for c in allowed if c in pos), dtype=np.int64)
+                if len(self._memo) >= self._MEMO_MAX:
+                    self._memo.clear()
+                self._memo[memo_key] = rows
+            return self._ids, self._mat, rows
+
+
+_VECTOR_CACHE = _VectorCache()
+
+
+def _reset_vector_cache():
+    """Drop the resident matrix (tests, or after a bulk change made in this process)."""
+    _VECTOR_CACHE.reset()
+
+
 def _vector_search(db_path: str, query: str, candidate_k: int,
                    category_id: Optional[int] = None,
                    scope_tids: Optional[list[int]] = None,
@@ -250,42 +379,26 @@ def _vector_search(db_path: str, query: str, candidate_k: int,
     # otherwise a change of EMBED_MODEL/EMBED_VERSION would silently mix cosines of different
     # models/cuts (a BLOB of the same size does not mean the same model).
     axes_sql, axes_params = _record_axes_sql(category_id, tags, since, until)
-    sql = ("SELECT ch.id, ch.embedding FROM chunks ch WHERE ch.embedding IS NOT NULL "
-           "AND ch.transcription_id IN (SELECT id FROM transcriptions "
+    # Only ids: the vectors come from the resident matrix. The embedding IS NOT NULL
+    # check is the cache's job too (it remembers ids without a usable vector) --
+    # in SQL it forces a read of every row's BLOB header.
+    sql = ("SELECT ch.id FROM chunks ch "
+           "WHERE ch.transcription_id IN (SELECT id FROM transcriptions "
            "WHERE deleted_at IS NULL AND duplicate_of IS NULL "
            "AND embedding_model = ? AND embedding_version = ?" + axes_sql + ")")
     params: list = [embeddings.EMBED_MODEL, embeddings.EMBED_VERSION] + axes_params
     scope_sql, scope_params = _scope_sql(scope_tids)
     sql += scope_sql
     params += scope_params
-    with get_db_connection(db_path) as conn:
-        rows = conn.execute(sql, params).fetchall()
-    if not rows:
+    ids, mat, rows = _VECTOR_CACHE.rows_for(db_path, sql, params)
+    if rows.size == 0:
         return []
-    ids = np.empty(len(rows), dtype=np.int64)
-    mat = np.empty((len(rows), embeddings.EMBED_DIM), dtype=np.float32)
-    n = 0
-    for r in rows:
-        vec = embeddings.blob_to_vec(r["embedding"])
-        if vec.shape[0] != embeddings.EMBED_DIM:
-            # The filter on (embedding_model, embedding_version) above should already have
-            # narrowed the rows to the current pair -- a dimension mismatch here means a
-            # corrupted BLOB or a version/dim desync, not the ordinary path of
-            # ageing. It used to be skipped silently -- no trace in the log,
-            # if the archive suddenly accumulated incompatible vectors.
-            logger.error(
-                "[retrieval] chunk id=%s: vector size %d != EMBED_DIM=%d "
-                "(model/version %s) -- skipping", r["id"], vec.shape[0],
-                embeddings.EMBED_DIM, embeddings.EMBED_MODEL)
-            continue
-        ids[n] = r["id"]
-        mat[n] = vec
-        n += 1
-    if n == 0:
-        return []
-    sims = mat[:n] @ qvec  # both normalized → dot = cosine
+    # Score the whole resident block, then pick the allowed rows: fancy-indexing the
+    # matrix first would copy hundreds of MB per call on the live archive.
+    n = int(rows.max()) + 1
+    sims = (mat[:n] @ qvec)[rows]  # both normalized → dot = cosine
     top = np.argsort(-sims)[:candidate_k]
-    return [(int(ids[i]), float(sims[i])) for i in top]
+    return [(int(ids[rows[i]]), float(sims[i])) for i in top]
 
 
 def _fts_search(db_path: str, query: str, candidate_k: int,
@@ -727,7 +840,9 @@ def search(db_path: str, query: str, top_k: int = 8,
            *,
            tags: Optional[list[str]] = None,
            since: Optional[str] = None,
-           until: Optional[str] = None) -> dict:
+           until: Optional[str] = None,
+           variants: Optional[list[str]] = None,
+           exclude_chunk_ids: Optional[list[int]] = None) -> dict:
     """Hybrid search. category_id -- restrict to a node of the directions tree
     (None = all): a direction id expands into itself AND its projects,
     a project id gives only itself, 'none' -- records without a direction
@@ -759,6 +874,13 @@ def search(db_path: str, query: str, top_k: int = 8,
     alternative formulations of the query (Claude) give ADDITIONAL vector+FTS
     sub-queries into the same list before RRF (`_rrf` does not tell them from
     the original -- it does not touch RRF/recency/cap/rerank/comment layer).
+    variants -- spec search-multi-query: the CLIENT's own extra phrasings (uk/ru/en, synonyms),
+    keyword-only. Each adds vector+FTS lists exactly like a C7 rewrite variant (same labels,
+    same RRF); the output then carries a top-level `variants` key. No LLM call.
+    exclude_chunk_ids -- chunk ids the caller has already seen: dropped from the fused list
+    right after RRF, BEFORE the comment-share and per-meeting caps, so a follow-up round still
+    fills `top_k`; the candidate pool grows by their count (at most +200). Comments are not
+    chunk ids and are never excluded.
     Returns {"query", "chunks": [...], "vector_available": bool}."""
     query = (query or "").strip()
     if not query:
@@ -771,7 +893,8 @@ def search(db_path: str, query: str, top_k: int = 8,
     if rewrite is None:
         rewrite = _settings.env_bool("RAG_QUERY_REWRITE")
 
-    candidate_k = candidate_k or max(top_k * 5, 40)
+    excluded = {int(x) for x in (exclude_chunk_ids or [])}
+    candidate_k = (candidate_k or max(top_k * 5, 40)) + min(len(excluded), 200)
     axes = {"tags": tags, "since": since, "until": until}
     vec_hits = _vector_search(db_path, query, candidate_k, category_id, scope_tids, **axes)
     fts_hits = _fts_search(db_path, query, candidate_k, category_id, scope_tids, **axes)
@@ -795,6 +918,16 @@ def search(db_path: str, query: str, top_k: int = 8,
             lists.append(_fts_search(db_path, variant, candidate_k, category_id,
                                      scope_tids, **axes))
             labels.append("fts")
+
+    # search-multi-query: the client's own phrasings join the same lists the same way.
+    client_variants = [v for v in (variants or []) if v and v.strip()]
+    for variant in client_variants:
+        lists.append(_vector_search(db_path, variant, candidate_k, category_id,
+                                    scope_tids, **axes))
+        labels.append("vector")
+        lists.append(_fts_search(db_path, variant, candidate_k, category_id,
+                                 scope_tids, **axes))
+        labels.append("fts")
 
     if include_comments:
         # The comment index may be absent on an old DB (migration v37 not yet
@@ -833,6 +966,8 @@ def search(db_path: str, query: str, top_k: int = 8,
                 smap[cid] = (pos, raw)
 
     fused = _rrf(lists, labels)
+    if excluded:
+        fused = {k: v for k, v in fused.items() if _is_comment_key(k) or k not in excluded}
     if not fused:
         return {"query": query, "chunks": [], "vector_available": embeddings.is_available()}
 
@@ -991,7 +1126,10 @@ def search(db_path: str, query: str, top_k: int = 8,
                                   rerank_scores, rerank_moved, stage_maps, explain, rec_w, com_w,
                                   _capped, rewrite_variants)
         out.append(entry)
-    return {"query": query, "chunks": out, "vector_available": embeddings.is_available()}
+    result = {"query": query, "chunks": out, "vector_available": embeddings.is_available()}
+    if client_variants:
+        result["variants"] = client_variants
+    return result
 
 
 #: How many attached comments to add to one answer at most. The ceiling

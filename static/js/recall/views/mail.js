@@ -16,6 +16,7 @@
         CONNECT_FAILED: 'mail.err.connectFailed',
         FOLDER_MISSING: 'mail.err.folderMissing',
         PROTOCOL: 'mail.err.protocol',
+        GOOGLE_REAUTH_REQUIRED: 'mail.google.reauth',
     };
     const errText = (code) => R.t(ERR_KEYS[code] || 'mail.err.unknown');
 
@@ -97,17 +98,26 @@
         const sys = labels.filter((l) => l.system);
         const main = labels.filter((l) => !l.system);
         const open = !!showSystem[a.id];
+        // Google accounts (auth_kind='google') hold no app password: badge + Settings link instead of the password state and delete.
+        const isGoogle = a.auth_kind === 'google';
+        const state = isGoogle
+            ? `<span class="rc-mailacc__badge">${R.t('mail.google.badge')}</span>
+                    <span class="rc-mailacc__state${a.configured ? '' : ' is-bad'}">${R.t(a.configured ? 'mail.google.ok' : 'mail.google.notConnected')}</span>`
+            : `<span class="rc-mailacc__state${a.configured ? '' : ' is-bad'}">${R.t(a.configured ? 'mail.account.configured' : 'mail.account.notConfigured')}</span>`;
+        const removeCtrl = isGoogle
+            ? `<a class="rc-btn rc-btn--sm" href="/settings#google"><i class="fa-solid fa-gear"></i> ${R.t('mail.google.settingsLink')}</a>`
+            : `<button class="rc-btn rc-btn--sm" data-act="delete"><i class="fa-solid fa-trash"></i> ${R.t('mail.account.delete')}</button>`;
         return `<section class="rc-mailacc" data-acc="${a.id}">
             <div class="rc-mailacc__head">
                 <div class="rc-mailacc__who">
                     <strong>${U.esc(a.address)}</strong>
-                    <span class="rc-mailacc__state${a.configured ? '' : ' is-bad'}">${R.t(a.configured ? 'mail.account.configured' : 'mail.account.notConfigured')}</span>
+                    ${state}
                     <span class="rc-mailacc__meta">${U.esc(poll)}</span>
                     ${a.last_error_code ? `<span class="rc-mailacc__err">${U.esc(errText(a.last_error_code))}</span>` : ''}
                 </div>
                 <div class="rc-mailacc__ctrl">
                     <button class="rc-btn rc-btn--sm" data-act="refresh"><i class="fa-solid fa-rotate"></i> ${R.t('mail.account.refreshLabels')}</button>
-                    <button class="rc-btn rc-btn--sm" data-act="delete"><i class="fa-solid fa-trash"></i> ${R.t('mail.account.delete')}</button>
+                    ${removeCtrl}
                 </div>
             </div>
             <div class="rc-mailacc__deeper">
@@ -161,9 +171,10 @@
                 paint(ctx);
             } catch (e) { UI.toast(e.message, 'error'); }
         });
-        el.querySelector('[data-act="delete"]').addEventListener('click', async () => {
+        const delBtn = el.querySelector('[data-act="delete"]');   // absent on Google rows (link to Settings instead)
+        if (delBtn) delBtn.addEventListener('click', async () => {
             try {
-                const r = await UI.gated(el.querySelector('[data-act="delete"]'), () => R.api.del('/api/mail/accounts/' + id).then(() => true));
+                const r = await UI.gated(delBtn, () => R.api.del('/api/mail/accounts/' + id).then(() => true));
                 if (!r) return;
                 accounts = accounts.filter((x) => x.id !== id);
                 UI.toast(R.t('mail.account.deleted'), 'success');

@@ -19,6 +19,7 @@ from app.services import models as _models
 # of the intro period is needed, add a date-dependent branch).
 MODEL_PRICES: dict[str, tuple[float, float]] = {
     _models.HAIKU_4_5: (1.0, 5.0),
+    "claude-haiku-5-5": (0.10, 0.50),     # document pictures default (doc-visuals, the brief's prices)
     _models.SONNET_4_6: (3.0, 15.0),
     _models.SONNET_5: (3.0, 15.0),        # TODO: $2/$10 intro price through 2026-08-31 not accounted for
     _models.OPUS_4_6: (5.0, 25.0),

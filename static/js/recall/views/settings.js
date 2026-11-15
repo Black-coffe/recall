@@ -31,9 +31,21 @@
                 <h2 class="rc-set__h">AI · Claude</h2>
                 <div id="rcSetAiKey">${UI.skeletonList(1)}</div>
             </section>
+            <section class="rc-set" id="google">
+                <h2 class="rc-set__h">${R.t('settings.google.title')}</h2>
+                <div id="rcSetGoogle">${UI.skeletonList(1)}</div>
+            </section>
             <section class="rc-set">
                 <h2 class="rc-set__h">${R.t('settings.cal.title')}</h2>
                 <div id="rcSetCal">${UI.skeletonList(1)}</div>
+            </section>
+            <section class="rc-set" id="watch">
+                <h2 class="rc-set__h">${R.t('settings.watch.title')}</h2>
+                <div id="rcSetWatch">${UI.skeletonList(1)}</div>
+            </section>
+            <section class="rc-set">
+                <h2 class="rc-set__h">${R.t('settings.tgcards.title')}</h2>
+                <div id="rcSetTgCards">${UI.skeletonList(1)}</div>
             </section>
             <section class="rc-set">
                 <h2 class="rc-set__h">${R.t('settings.models.title')}</h2>
@@ -80,7 +92,10 @@
         loadLang(ctx);
         loadSystem(ctx);
         loadAiKey(ctx);
+        loadGoogle(ctx);
         loadCalendars(ctx);
+        loadWatch(ctx);
+        loadTgCards(ctx);
         loadUpdateStatus(ctx);
         loadModels(ctx);
         loadCopilot(ctx);
@@ -205,6 +220,107 @@
         });
     }
 
+    // ---- Google Workspace (google-workspace-connect-07) ------------------------------
+    // Accounts from GET /api/settings/google (plan C9). The client secret is typed only on the
+    // one-time /connect/google/ page (opened in a new tab); this view never sees a token.
+    async function loadGoogle(ctx) {
+        const box = ctx.mount.querySelector('#rcSetGoogle');
+        if (!box) return;
+        let d;
+        try { d = await R.api.get('/api/settings/google'); }
+        catch (err) { box.innerHTML = UI.error(err && err.message); return; }
+        if (!ctx.isCurrent()) return;
+        renderGoogle(ctx, box, d || {});
+    }
+
+    // Literal map: server error_code -> dictionary key (no dynamic key strings).
+    const GOOGLE_ERR_KEYS = {
+        GOOGLE_REAUTH_REQUIRED: 'settings.google.err.reauth',
+        GOOGLE_NOT_CONFIGURED: 'settings.google.err.notConfigured',
+        GOOGLE_AUTH_FAILED: 'settings.google.err.authFailed',
+        GOOGLE_RATE_LIMITED: 'settings.google.err.rateLimited',
+        GOOGLE_API_FAILED: 'settings.google.err.apiFailed',
+        NOT_FOUND: 'settings.google.err.notFound',
+    };
+
+    function googleCodeText(code) {
+        return R.t(GOOGLE_ERR_KEYS[code] || 'settings.google.err.generic');
+    }
+
+    function googleErr(e) {
+        const code = e && e.body && e.body.error_code;
+        if (code && GOOGLE_ERR_KEYS[code]) return R.t(GOOGLE_ERR_KEYS[code]);
+        return (e && e.message) || R.t('settings.google.err.generic');
+    }
+
+    // One-time connect page: the same pattern as the Calendars and Telegram cards sections.
+    async function startGoogleConnect(btn) {
+        btn.disabled = true;
+        try {
+            const r = await R.api.post('/api/settings/google/connect-link', {});
+            window.open(r.connect_url, '_blank', 'noopener');
+            UI.toast(R.t('settings.google.linkOpened'), 'info');
+        } catch (e) { UI.toast(googleErr(e), 'error'); }
+        finally { btn.disabled = false; }
+    }
+
+    function googleAccountHTML(a) {
+        const cal = a.calendar;
+        const calText = !cal ? R.t('settings.google.calNone')
+            : (cal.enabled ? R.t('settings.google.calOn', { n: R.i18n.num(cal.events || 0) }) : R.t('settings.google.calOff'));
+        const sync = a.drive_synced_at ? U.esc(U.fmtDate(a.drive_synced_at)) : R.t('settings.google.never');
+        const err = a.last_error_code ? ` · <span class="rc-mailacc__err">${U.esc(googleCodeText(a.last_error_code))}</span>` : '';
+        const reauth = a.last_error_code === 'GOOGLE_REAUTH_REQUIRED'
+            ? `<p class="rc-tgcards__note"><i class="fa-solid fa-rotate"></i> ${R.t('settings.google.reconnect')}</p>` : '';
+        return `<div class="rc-prov" style="margin-bottom:8px" data-google="${a.id}">
+                <div class="rc-prov__cell"><div class="rc-prov__k">Google</div>
+                    <div class="rc-prov__v">${U.esc(a.address)}</div></div>
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.google.labelsK')}</div>
+                    <div class="rc-prov__v">${R.t('settings.google.labelsCount', { n: R.i18n.num(a.labels_enabled || 0) })}</div></div>
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.google.calendarK')}</div>
+                    <div class="rc-prov__v">${U.esc(calText)}</div></div>
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.google.driveK')}</div>
+                    <div class="rc-prov__v"><label><input type="checkbox" data-google-drive="${a.id}"${a.drive_enabled ? ' checked' : ''}> ${R.t('settings.google.driveOn')}</label>
+                        · ${R.t('settings.google.driveFiles', { n: R.i18n.num(a.drive_files || 0) })}</div></div>
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.google.lastSync')}</div>
+                    <div class="rc-prov__v">${sync}${err}</div></div>
+                <div class="rc-prov__cell">
+                    <button class="rc-btn rc-btn--sm" data-google-del="${a.id}" title="${R.t('settings.google.disconnect')}"><i class="fa-solid fa-link-slash"></i> ${R.t('settings.google.disconnect')}</button>
+                </div>
+            </div>${reauth}`;
+    }
+
+    function renderGoogle(ctx, box, d) {
+        const accounts = d.accounts || [];
+        const rows = accounts.map(googleAccountHTML).join('');
+        box.innerHTML = `
+            <p class="rc-mono" style="color:var(--rc-ink-3);margin:0 0 10px;font-size:var(--rc-t-xs)">${R.t('settings.google.lede')}</p>
+            ${d.client_configured ? '' : `<p class="rc-calguide__note"><i class="fa-solid fa-triangle-exclamation"></i> ${R.t('settings.google.clientMissing')}</p>`}
+            ${rows || `<p class="rc-mono" style="margin:0 0 10px">${R.t('settings.google.none')}</p>`}
+            <div class="rc-newcat">
+                <button class="rc-btn rc-btn--primary rc-btn--sm" id="rcGoogleConnect"><i class="fa-brands fa-google"></i> ${R.t('settings.google.connect')}</button>
+            </div>
+            <p class="rc-mono" style="color:var(--rc-ink-3);margin:10px 0 0;font-size:var(--rc-t-xs)">${R.t('settings.google.labelsPointer')}</p>`;
+
+        box.querySelector('#rcGoogleConnect').addEventListener('click', (ev) => startGoogleConnect(ev.currentTarget));
+        box.querySelectorAll('[data-google-drive]').forEach((inp) => inp.addEventListener('change', async () => {
+            inp.disabled = true;
+            try {
+                await R.api.patch('/api/settings/google/' + inp.dataset.googleDrive, { drive_enabled: inp.checked });
+                UI.toast(R.t('settings.google.driveSaved'), 'info');
+            } catch (e) { UI.toast(googleErr(e), 'error'); }
+            loadGoogle(ctx);
+        }));
+        box.querySelectorAll('[data-google-del]').forEach((btn) => btn.addEventListener('click', async () => {
+            try {
+                const r = await UI.gated(btn, () => R.api.del('/api/settings/google/' + btn.dataset.googleDel));
+                if (!r) return;
+                UI.toast(R.t('settings.google.disconnected', { labels: R.i18n.num(r.labels_disabled || 0) }), 'info');
+                loadGoogle(ctx);
+            } catch (e) { UI.toast(googleErr(e), 'error'); }
+        }));
+    }
+
     // ---- calendars (k6-calendar-ics) ------------------------------------------------
     // The secret ICS address is typed only on the one-time local /connect/calendar/ page
     // (opened in a new tab); this view sees labels, sync times and counters, never the address.
@@ -290,6 +406,345 @@
         }));
     }
 
+    // ---- watched folders (watched-folders-06) ---------------------------------------
+    // GET /api/settings/watch-folders: allowed roots, limits and folders with counters. Error codes,
+    // reasons and statuses reach dictionary keys only through the literal maps below.
+    async function loadWatch(ctx) {
+        const box = ctx.mount.querySelector('#rcSetWatch');
+        if (!box) return;
+        let d;
+        try {
+            await UI.loadCategories();
+            d = await R.api.get('/api/settings/watch-folders');
+        } catch (err) { box.innerHTML = UI.error(err && err.message); return; }
+        if (!ctx.isCurrent()) return;
+        renderWatch(ctx, box, d || {});
+    }
+
+    const WATCH_ERR_KEYS = {
+        PATH_NOT_ALLOWED: 'settings.watch.err.pathNotAllowed',
+        WATCH_FOLDER_OVERLAP: 'settings.watch.err.overlap',
+        WATCH_POLLER_OFF: 'settings.watch.err.pollerOff',
+        NOT_FOUND: 'settings.watch.err.notFound',
+        USE_UI: 'settings.watch.err.useUi',
+    };
+    const WATCH_REASON_KEYS = {
+        body: 'settings.watch.err.body',
+        path: 'settings.watch.err.path',
+        not_a_folder: 'settings.watch.err.notAFolder',
+        category: 'settings.watch.err.category',
+        enrich: 'settings.watch.err.enrich',
+        enabled: 'settings.watch.err.enabled',
+        status: 'settings.watch.err.status',
+    };
+    const WATCH_STATUS_KEYS = {
+        new: 'settings.watch.st.new',
+        ok: 'settings.watch.st.ok',
+        unavailable: 'settings.watch.st.unavailable',
+        error: 'settings.watch.st.error',
+    };
+    const WATCH_REASON_TEXT_KEYS = {
+        too_large: 'settings.watch.reason.tooLarge',
+        no_text: 'settings.watch.reason.noText',
+        parse_error: 'settings.watch.reason.parseError',
+        cloud_only: 'settings.watch.reason.cloudOnly',
+    };
+    const WATCH_FILE_HEAD_KEYS = {
+        missing: 'settings.watch.filesHead.missing',
+        skipped: 'settings.watch.filesHead.skipped',
+        error: 'settings.watch.filesHead.error',
+    };
+
+    function watchErr(e) {
+        const b = (e && e.body) || {};
+        if (b.error_code === 'INVALID_ARGUMENT') return R.t(WATCH_REASON_KEYS[b.reason] || 'settings.watch.err.body');
+        if (b.error_code === 'WATCH_FOLDER_OVERLAP') return R.t(WATCH_ERR_KEYS.WATCH_FOLDER_OVERLAP, { path: b.conflict || '' });
+        if (b.error_code && WATCH_ERR_KEYS[b.error_code]) return R.t(WATCH_ERR_KEYS[b.error_code]);
+        return (e && e.message) || R.t('settings.watch.err.generic');
+    }
+
+    function watchCountsHTML(f) {
+        const c = f.counts || {};
+        const n = (v) => R.i18n.num(v || 0);
+        return [
+            ['settings.watch.cnt.archive', (c.synced || 0) + (c.linked || 0)],
+            ['settings.watch.cnt.missing', c.missing],
+            ['settings.watch.cnt.waiting', c.waiting],
+            ['settings.watch.cnt.skipped', c.skipped],
+            ['settings.watch.cnt.cloudOnly', c.cloud_only],
+            ['settings.watch.cnt.errors', c.errors],
+            ['settings.watch.cnt.pending', f.pending],
+        ].map(([key, v]) => R.t(key, { n: n(v) })).join(' · ');
+    }
+
+    function watchFolderHTML(f) {
+        const label = UI.catLabel(f.category_id);
+        const st = !f.enabled ? R.t('settings.watch.st.paused') : R.t(WATCH_STATUS_KEYS[f.status] || 'settings.watch.st.other');
+        const scan = f.last_scan_at ? U.esc(U.fmtDate(f.last_scan_at)) : R.t('settings.watch.never');
+        const c = f.counts || {};
+        const problems = (c.missing || 0) + (c.skipped || 0) + (c.errors || 0);
+        const files = problems
+            ? `<details class="rc-hint rc-watchfiles" data-watch-files-box="${f.id}"><summary>${R.t('settings.watch.files')}</summary><div class="rc-watchfiles__body"></div></details>`
+            : '';
+        return `<div class="rc-prov" style="margin-bottom:8px" data-watch="${f.id}">
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.watch.pathK')}</div>
+                    <div class="rc-prov__v rc-mono">${U.esc(f.path)}</div></div>
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.watch.dirK')}</div>
+                    <div class="rc-prov__v">${U.esc(label.text || R.t('settings.watch.noDir'))}</div></div>
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.watch.statusK')}</div>
+                    <div class="rc-prov__v">${U.esc(st)} · ${R.t('settings.watch.lastScan')}: ${scan}</div></div>
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.watch.countsK')}</div>
+                    <div class="rc-prov__v">${watchCountsHTML(f)}</div></div>
+                <div class="rc-prov__cell"><div class="rc-prov__k">${R.t('settings.watch.switchesK')}</div>
+                    <div class="rc-prov__v">
+                        <label><input type="checkbox" data-watch-enrich="${f.id}"${f.enrich ? ' checked' : ''}> ${R.t('settings.watch.enrichOn')}</label><br>
+                        <label><input type="checkbox" data-watch-pause="${f.id}"${f.enabled ? ' checked' : ''}> ${R.t('settings.watch.enabledOn')}</label>
+                    </div></div>
+                <div class="rc-prov__cell">
+                    <button class="rc-btn rc-btn--sm" data-watch-sync="${f.id}"><i class="fa-solid fa-rotate"></i> ${R.t('settings.watch.sync')}</button>
+                    <button class="rc-btn rc-btn--sm" data-watch-del="${f.id}" title="${R.t('settings.watch.remove')}"><i class="fa-solid fa-link-slash"></i> ${R.t('settings.watch.remove')}</button>
+                </div>
+            </div>${files}`;
+    }
+
+    function renderWatch(ctx, box, d) {
+        const roots = d.roots || [];
+        if (!roots.length) {
+            box.innerHTML = `<p class="rc-calguide__note"><i class="fa-solid fa-triangle-exclamation"></i> ${R.t('settings.watch.noRoots')}</p>`;
+            return;
+        }
+        const s = d.settings || {};
+        const rules = [
+            'settings.watch.rule1', 'settings.watch.rule2', 'settings.watch.rule3', 'settings.watch.rule4',
+            'settings.watch.rule5', 'settings.watch.rule6', 'settings.watch.rule7', 'settings.watch.rule8',
+        ].map((k) => `<li>${R.t(k)}</li>`).join('');
+        const rows = (d.folders || []).map(watchFolderHTML).join('');
+        box.innerHTML = `
+            <p class="rc-mono" style="color:var(--rc-ink-3);margin:0 0 10px;font-size:var(--rc-t-xs)">${R.t('settings.watch.lede')}</p>
+            ${UI.hint('<ul class="rc-watchrules">' + rules + '</ul>').outerHTML}
+            <p class="rc-mono" style="margin:0 0 6px;font-size:var(--rc-t-xs)">${R.t('settings.watch.roots')}: ${roots.map((r) => U.esc(r)).join(' · ')}</p>
+            <p class="rc-mono" style="color:var(--rc-ink-3);margin:0 0 10px;font-size:var(--rc-t-xs)">${R.t('settings.watch.limits', {
+                poll: R.i18n.num(s.poll_minutes || 0), mb: R.i18n.num(s.max_mb || 0), files: R.i18n.num(s.max_files_per_pass || 0),
+            })}</p>
+            ${rows || `<p class="rc-mono" style="margin:0 0 10px">${R.t('settings.watch.none')}</p>`}
+            <div class="rc-newcat" style="flex-wrap:wrap">
+                <input class="rc-input rc-mono" id="rcWatchPath" maxlength="500" placeholder="${R.t('settings.watch.pathPh')}" style="max-width:420px">
+                <select class="rc-select" id="rcWatchCat" aria-label="${R.t('settings.watch.dirLabel')}" style="max-width:240px">${UI.catOptions(null, { first: 'none', newOpt: false })}</select>
+                <label class="rc-check"><input type="checkbox" id="rcWatchEnrich"> <span>${R.t('settings.watch.enrich')}</span></label>
+                <button class="rc-btn rc-btn--primary rc-btn--sm" id="rcWatchAdd"><i class="fa-solid fa-folder-plus"></i> ${R.t('settings.watch.add')}</button>
+            </div>
+            <p class="rc-mono" style="color:var(--rc-ink-3);margin:6px 0 0;font-size:var(--rc-t-xs)">${R.t('settings.watch.enrichCaption')}</p>`;
+
+        box.querySelector('#rcWatchAdd').addEventListener('click', (ev) => addWatchFolder(ctx, box, ev.currentTarget));
+        box.querySelectorAll('[data-watch-enrich]').forEach((inp) => inp.addEventListener('change',
+            () => patchWatch(ctx, inp.dataset.watchEnrich, { enrich: inp.checked })));
+        box.querySelectorAll('[data-watch-pause]').forEach((inp) => inp.addEventListener('change',
+            () => patchWatch(ctx, inp.dataset.watchPause, { enabled: inp.checked })));
+        box.querySelectorAll('[data-watch-sync]').forEach((btn) => btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            try { await R.api.post('/api/settings/watch-folders/' + btn.dataset.watchSync + '/sync', {}); UI.toast(R.t('settings.watch.syncQueued'), 'info'); }
+            catch (e) { UI.toast(watchErr(e), 'error'); }
+            finally { btn.disabled = false; }
+        }));
+        box.querySelectorAll('[data-watch-del]').forEach((btn) => btn.addEventListener('click', async () => {
+            try {
+                const r = await UI.gated(btn, () => R.api.del('/api/settings/watch-folders/' + btn.dataset.watchDel).then(() => true));
+                if (!r) return;
+                UI.toast(R.t('settings.watch.removed'), 'info');
+                loadWatch(ctx);
+            } catch (e) { UI.toast(watchErr(e), 'error'); }
+        }));
+        box.querySelectorAll('[data-watch-files-box]').forEach((det) => det.addEventListener('toggle', () => {
+            if (det.open && !det.dataset.loaded) { det.dataset.loaded = '1'; loadWatchFiles(det); }
+        }));
+    }
+
+    async function patchWatch(ctx, id, body) {
+        try { await R.api.patch('/api/settings/watch-folders/' + id, body); UI.toast(R.t('settings.watch.saved'), 'info'); }
+        catch (e) { UI.toast(watchErr(e), 'error'); }
+        loadWatch(ctx);
+    }
+
+    async function addWatchFolder(ctx, box, btn) {
+        const path = box.querySelector('#rcWatchPath').value.trim();
+        if (!path) { UI.toast(R.t('settings.watch.enterPath'), 'error'); return; }
+        const cat = box.querySelector('#rcWatchCat').value;
+        const body = { path, category_id: cat ? Number(cat) : null, enrich: box.querySelector('#rcWatchEnrich').checked };
+        try {
+            const r = await UI.gated(btn, () => R.api.post('/api/settings/watch-folders', body));
+            if (!r) return;
+            UI.toast(R.t('settings.watch.added'), 'success');
+            loadWatch(ctx);
+        } catch (e) { UI.toast(watchErr(e), 'error'); }
+    }
+
+    // Problem files of one folder: missing, skipped and error rows, 50 per status.
+    async function loadWatchFiles(det) {
+        const body = det.querySelector('.rc-watchfiles__body');
+        const id = det.dataset.watchFilesBox;
+        body.innerHTML = UI.skeletonList(2);
+        try {
+            const sections = await Promise.all(['missing', 'skipped', 'error'].map((st) =>
+                R.api.get('/api/settings/watch-folders/' + id + '/files?status=' + st + '&limit=50')
+                    .then((r) => watchFileListHTML(st, r.files || [], r.total || 0))));
+            body.innerHTML = sections.join('');
+        } catch (e) { body.innerHTML = UI.error(watchErr(e)); }
+    }
+
+    function watchFileListHTML(st, files, total) {
+        const head = `<div class="rc-mono" style="margin:8px 0 4px;color:var(--rc-ink-2)">${R.t(WATCH_FILE_HEAD_KEYS[st])} · ${R.i18n.num(total)}</div>`;
+        if (!files.length) return head + `<p class="rc-mono" style="margin:0 0 6px;color:var(--rc-ink-3)">${R.t('settings.watch.filesNone')}</p>`;
+        const items = files.map((f) => {
+            const reason = f.reason ? ' — ' + R.t(WATCH_REASON_TEXT_KEYS[f.reason] || 'settings.watch.reason.other') : '';
+            const link = f.transcription_id
+                ? ` · <a href="/transcript/${U.esc(U.slug(f.transcription_id, f.rel_path))}">${R.t('settings.watch.openRecord')}</a>` : '';
+            return `<li><span class="rc-mono">${U.esc(f.rel_path)}</span>${U.esc(reason)}${link}</li>`;
+        }).join('');
+        return head + `<ul class="rc-watchfiles__list">${items}</ul>`;
+    }
+
+    // ---- Telegram cards setup (tg-task-miniapp-06) ------------------------------------
+    // Three steps (bot, phone address, check) from GET /api/settings/telegram-cards. The bot token is typed
+    // only on the one-time local connect page; the chat id is saved only through "This is me".
+    async function loadTgCards(ctx) {
+        const box = ctx.mount.querySelector('#rcSetTgCards');
+        if (!box) return;
+        let d;
+        try { d = await R.api.get('/api/settings/telegram-cards'); }
+        catch (err) { box.innerHTML = UI.error(err && err.message); return; }
+        if (!ctx.isCurrent()) return;
+        renderTgCards(ctx, box, d || {});
+    }
+
+    function tgReason(code) {
+        const key = 'settings.tgcards.reason.' + code;
+        const txt = R.t(key);
+        return txt === key ? R.t('settings.tgcards.reason.other') : txt;
+    }
+
+    function tgErr(e) {
+        if ((e && e.body && e.body.code === 'USE_UI') || (e && e.status === 403)) return R.t('settings.tgcards.err.useUi');
+        const reason = e && e.body && e.body.reason;
+        if (reason) return tgReason(reason);
+        return (e && e.message) || R.t('settings.tgcards.err.generic');
+    }
+
+    function renderTgCards(ctx, box, d) {
+        const steps = d.steps || [];
+        const firstBad = steps.findIndex((s) => !s.ok);
+        const ts = d.tailscale || {};
+        const mark = (ok) => `<i class="fa-solid ${ok ? 'fa-circle-check' : 'fa-circle'}" style="color:${ok ? 'var(--rc-ok)' : 'var(--rc-err)'}"></i>`;
+        const actionFor = (id) => {
+            if (id === 'bot') {
+                return `<button class="rc-btn rc-btn--primary rc-btn--sm" data-tg-botlink><i class="fa-brands fa-telegram"></i> ${R.t('settings.tgcards.bot.open')}</button>
+                    <button class="rc-btn rc-btn--sm" data-tg-find><i class="fa-solid fa-magnifying-glass"></i> ${R.t('settings.tgcards.find.btn')}</button>
+                    <p class="rc-mono rc-tgcards__note">${R.t('settings.tgcards.find.hint')}</p>
+                    <div class="rc-tgcards__cands" data-tg-cands></div>`;
+            }
+            if (id === 'address') {
+                const sug = ts.suggested_url
+                    ? `<p class="rc-tgcards__note">${R.t('settings.tgcards.url.detected')}: <b>${U.esc(ts.suggested_url)}</b>
+                        <button class="rc-btn rc-btn--sm" data-tg-use="${U.esc(ts.suggested_url)}">${R.t('settings.tgcards.url.use')}</button></p>`
+                    : `<p class="rc-tgcards__note">${R.t('settings.tgcards.url.noTailscale')}</p>`;
+                const cmd = d.serve_command
+                    ? `<p class="rc-tgcards__note">${R.t('settings.tgcards.serve.title')}</p>
+                        <pre class="rc-tgcards__cmd">${U.esc(d.serve_command)}</pre>
+                        <button class="rc-btn rc-btn--sm" data-tg-copy><i class="fa-regular fa-copy"></i> ${R.t('settings.tgcards.serve.copy')}</button>`
+                    : '';
+                return `${sug}
+                    <div class="rc-newcat">
+                        <input class="rc-input" id="rcTgUrl" placeholder="${R.t('settings.tgcards.url.ph')}" style="max-width:320px" value="${U.esc(ts.suggested_url || '')}">
+                        <button class="rc-btn rc-btn--primary rc-btn--sm" data-tg-saveurl>${R.t('settings.tgcards.url.save')}</button>
+                    </div>${cmd}`;
+            }
+            return `<button class="rc-btn rc-btn--primary rc-btn--sm" data-tg-test><i class="fa-solid fa-paper-plane"></i> ${R.t('settings.tgcards.test.btn')}</button>`;
+        };
+        const rows = steps.map((s, i) => {
+            const state = s.ok ? R.t('settings.tgcards.ok') : (i === firstBad ? R.t('settings.tgcards.todo') : R.t('settings.tgcards.waiting'));
+            return `<li class="rc-tgcards__step" data-tg-step="${U.esc(s.id)}">
+                <div class="rc-tgcards__head">${mark(s.ok)} <b>${i + 1}. ${R.t('settings.tgcards.step.' + s.id)}</b> <span class="rc-mono">${state}</span></div>
+                ${!s.ok && s.reason ? `<p class="rc-tgcards__note">${U.esc(tgReason(s.reason))}</p>` : ''}
+                ${i === firstBad ? `<div class="rc-tgcards__act">${actionFor(s.id)}</div>` : ''}
+            </li>`;
+        }).join('');
+        box.innerHTML = `
+            <p class="rc-mono" style="color:var(--rc-ink-3);margin:0 0 10px;font-size:var(--rc-t-xs)">${R.t('settings.tgcards.lede')}</p>
+            <details class="rc-hint rc-calguide">
+                <summary>${R.t('settings.tgcards.guide.title')}</summary>
+                <ol class="rc-calguide__list">
+                    <li>${R.t('settings.tgcards.guide.s1')}</li>
+                    <li>${R.t('settings.tgcards.guide.s2')}</li>
+                    <li>${R.t('settings.tgcards.guide.s3')}</li>
+                </ol>
+                <p class="rc-calguide__note">${R.t('settings.tgcards.guide.more')}</p>
+            </details>
+            <ol class="rc-tgcards">${rows}</ol>
+            ${firstBad < 0 && steps.length ? `<p class="rc-mono">${R.t('settings.tgcards.allDone')}</p>` : ''}
+            ${d.restart_needed ? `<p class="rc-calguide__note"><i class="fa-solid fa-rotate"></i> ${R.t('settings.tgcards.restart')}</p>` : ''}`;
+
+        const on = (sel, fn) => { const el = box.querySelector(sel); if (el) el.addEventListener('click', fn); };
+        on('[data-tg-botlink]', async (ev) => {
+            const btn = ev.currentTarget; btn.disabled = true;
+            try {
+                const r = await R.api.post('/api/settings/telegram-cards/bot-link', {});
+                if (r.already_configured) { UI.toast(R.t('settings.tgcards.bot.already'), 'info'); return; }
+                window.open(r.connect_url, '_blank', 'noopener');
+                UI.toast(R.t('settings.tgcards.bot.opened'), 'info');
+            } catch (e) { UI.toast(tgErr(e), 'error'); }
+            finally { btn.disabled = false; }
+        });
+        on('[data-tg-find]', async (ev) => {
+            const btn = ev.currentTarget; btn.disabled = true;
+            const out = box.querySelector('[data-tg-cands]');
+            try {
+                const r = await R.api.post('/api/settings/telegram-cards/find-chat', {});
+                if (r.already_configured) { UI.toast(R.t('settings.tgcards.bot.already'), 'info'); loadTgCards(ctx); return; }
+                const c = r.candidates || [];
+                out.innerHTML = c.length ? c.map((x) => `<div class="rc-tgcards__cand">
+                        <span>${U.esc(x.name || '')}${x.username ? ' @' + U.esc(x.username) : ''}</span>
+                        <button class="rc-btn rc-btn--primary rc-btn--sm" data-tg-chat="${U.esc(String(x.chat_id))}">${R.t('settings.tgcards.find.confirm')}</button>
+                    </div>`).join('') : `<p class="rc-tgcards__note">${R.t('settings.tgcards.find.none')}</p>`;
+                out.querySelectorAll('[data-tg-chat]').forEach((b) => b.addEventListener('click', async () => {
+                    b.disabled = true;
+                    try {
+                        await R.api.post('/api/settings/telegram-cards/chat', { chat_id: b.dataset.tgChat });
+                        UI.toast(R.t('settings.tgcards.find.saved'), 'info');
+                        loadTgCards(ctx);
+                    } catch (e) { UI.toast(tgErr(e), 'error'); b.disabled = false; }
+                }));
+            } catch (e) { UI.toast(tgErr(e), 'error'); }
+            finally { btn.disabled = false; }
+        });
+        const saveUrl = async (url, btn) => {
+            if (btn) btn.disabled = true;
+            try {
+                await R.api.post('/api/settings/telegram-cards/public-url', { url });
+                UI.toast(R.t('settings.tgcards.url.saved'), 'info');
+                loadTgCards(ctx);
+            } catch (e) { UI.toast(tgErr(e), 'error'); if (btn) btn.disabled = false; }
+        };
+        on('[data-tg-saveurl]', (ev) => saveUrl((box.querySelector('#rcTgUrl').value || '').trim(), ev.currentTarget));
+        box.querySelectorAll('[data-tg-use]').forEach((b) => b.addEventListener('click', () => saveUrl(b.dataset.tgUse, b)));
+        on('[data-tg-copy]', async () => {
+            try { await navigator.clipboard.writeText(d.serve_command); UI.toast(R.t('settings.tgcards.serve.copied'), 'info'); }
+            catch (_) { UI.toast(R.t('settings.tgcards.err.generic'), 'error'); }
+        });
+        on('[data-tg-test]', async (ev) => {
+            const btn = ev.currentTarget; btn.disabled = true;
+            try {
+                await R.api.post('/api/pipes/task-proposals/run', {});
+                UI.toast(R.t('settings.tgcards.test.sent'), 'info');
+                // The run is a background job: step 3 turns green only once the deck went out.
+                setTimeout(() => { if (ctx.isCurrent()) loadTgCards(ctx); }, 8000);
+            } catch (e) {
+                const code = e && e.body && (e.body.error_code || e.body.code);
+                if ((e && e.status === 429) || code === 'COOLDOWN') UI.toast(R.t('settings.tgcards.test.cooldown'), 'error');
+                else if ((e && e.status === 503) || code === 'NOT_CONFIGURED') UI.toast(R.t('settings.tgcards.test.notConfigured'), 'error');
+                else UI.toast(tgErr(e), 'error');
+            } finally { btn.disabled = false; }
+        });
+    }
+
     // ---- categories: management (tree, CRUD + reparent + move/merge) ----
     let _cats = [];
     async function loadCategories(ctx) {
@@ -308,7 +763,7 @@
     }
 
     function treeNodeHTML(c) {
-        const color = c.color || '#6c757d';
+        const color = c.color || UI.cssVar('--rc-tag-default');
         const isProject = c.level === 'project';
         const count = isProject ? R.t('settings.cnt', { n: c.items || 0 })
             : R.t('settings.cnt', { n: c.items_total != null ? c.items_total : (c.count || 0) });
@@ -443,7 +898,7 @@
     }
 
     function tagRowHTML(t) {
-        const color = t.color || '#6c757d';
+        const color = t.color || UI.cssVar('--rc-tag-default');
         return `<div class="rc-catrow" data-id="${t.id}">
             <input type="color" class="rc-catrow__color" value="${U.esc(color)}" title="${R.t('settings.tags.color')}">
             <input class="rc-input rc-catrow__name" value="${U.esc(t.name)}" maxlength="40" aria-label="${R.t('settings.tags.name')}">

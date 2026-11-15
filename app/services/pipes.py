@@ -243,37 +243,30 @@ def _mcp_actions(db_path: str, now: datetime) -> dict:
 
 
 def task_proposals_batch(db_path: str, *, now: datetime) -> dict:
-    """The daily batch of task proposals (ADR-056 Decision 3).
+    """The daily task deck (tg-task-miniapp): the expiry pass (the only place a proposal
+    expires), then ``task_deck.build_deck`` (privacy-filtered, frozen for the day).
 
-    First the expiry pass (``commitments.expire_proposals``, the only place a proposal
-    expires), then the queue in ``proposal_queue`` order. Rows the privacy layer would hide
-    are dropped BEFORE taking ``PROPOSAL_BATCH``, so a private proposal never holds a slot
-    (it waits on the SPA tasks screen). -> ``{expired, queued, hidden, items}``; ``queued``
-    is every proposal in the queue, hidden ones included. No ``action_items`` -> ``reason``.
-    ``PrivacyError`` propagates (the run is ``blocked``)."""
-    from app.services import commitments
+    -> ``{day, total, kinds, queued, hidden, expired, address}`` and no task items: the message
+    is code-built from the deck; ``expired`` is how many proposals this pass expired (the message
+    names it). No ``action_items`` -> ``reason``. ``PrivacyError`` propagates (the run is ``blocked``)."""
+    from app.services import commitments, miniapp, task_deck
+    day = now.date().isoformat()
     with _connect(db_path) as conn:
         if not _has_table(conn, "action_items"):
             return {"reason": tr("telegram.brief.proposals.noTable", lang=server_lang()),
-                    "items": [], "queued": 0, "expired": 0, "hidden": 0}
-    expired = commitments.expire_proposals(db_path, now=now)["expired"]
-    queue = commitments.proposal_queue(db_path, limit=PROPOSAL_QUEUE_MAX)
-    kept, hidden = pipes_privacy.filter_data({"q": {"items": queue}}, db_path=db_path)
-    return {"expired": expired, "queued": len(queue), "hidden": hidden,
-            "items": kept["q"]["items"][:commitments.PROPOSAL_BATCH]}
-
-
-#: How far down the queue the batch looks for rows the privacy layer keeps.
-PROPOSAL_QUEUE_MAX = 10000
+                    "day": day, "total": 0, "kinds": {}, "queued": 0, "hidden": 0,
+                    "address": None}
+    expired = int(commitments.expire_proposals(db_path, now=now).get("expired") or 0)
+    deck = task_deck.build_deck(db_path, today=now.date())
+    kinds: dict[str, int] = {}
+    for c in deck["cards"]:
+        kinds[c["kind"]] = kinds.get(c["kind"], 0) + 1
+    return {"day": day, "total": deck["total"], "kinds": kinds, "queued": deck["queued"],
+            "hidden": deck["hidden"], "expired": expired, "address": miniapp.check_address()}
 
 
 def _task_proposals(db_path: str, now: datetime) -> dict:
     return task_proposals_batch(db_path, now=now)
-
-
-def _mark_proposals_shown(db_path: str, item_ids: list[int], now: datetime) -> list[int]:
-    from app.services import commitments
-    return commitments.mark_shown(db_path, item_ids, source="bot", now=now)
 
 
 #: Closed registry of read functions. A new function goes only here, read-only only.
@@ -287,10 +280,9 @@ TOOLS: dict[str, Callable[[str, datetime], dict]] = {
 }
 
 #: Tool -> what happens after a SUCCESSFUL delivery with buttons, given the ids of the
-#: proposal cards that were rendered: the window clock starts only on a delivered card.
-AFTER_DELIVER: dict[str, Callable[[str, list[int], datetime], Any]] = {
-    "task_proposals": _mark_proposals_shown,
-}
+#: proposal cards that were rendered. Empty: the deck marks a card seen (``task_deck.mark_seen``)
+#: when it is on screen, never on delivery of a summary.
+AFTER_DELIVER: dict[str, Callable[[str, list[int], datetime], Any]] = {}
 
 
 # ----------------------------------------------------------- pipe file
@@ -392,7 +384,10 @@ def _connect(db_path: str) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def list_runs(db_path: str, *, pipe: Optional[str] = None, limit: int = 20) -> list[dict]:
+def list_runs(db_path: str, *, pipe: Optional[str] = None, limit: int = 20,
+              include_text: bool = False) -> list[dict]:
+    """Newest runs first. ``text`` (the delivered brief, ``ok`` runs only) is returned
+    only with ``include_text``, so status callers keep their small rows."""
     q = "SELECT * FROM pipe_runs"
     args: list[Any] = []
     if pipe:
@@ -401,7 +396,13 @@ def list_runs(db_path: str, *, pipe: Optional[str] = None, limit: int = 20) -> l
     q += " ORDER BY id DESC LIMIT ?"
     args.append(int(limit))
     with _connect(db_path) as conn:
-        return [dict(r) for r in conn.execute(q, args).fetchall()]
+        rows = [dict(r) for r in conn.execute(q, args).fetchall()]
+    for row in rows:
+        if include_text:
+            row.setdefault("text", None)   # a DB from before v66 has no column yet
+        else:
+            row.pop("text", None)
+    return rows
 
 
 #: A run hanging in `running` longer than this — the process died in the middle of it.
@@ -507,6 +508,8 @@ def is_empty(data: dict) -> bool:
     for result in data.values():
         if not isinstance(result, dict):
             continue
+        if isinstance(result.get("kinds"), dict) and (result.get("total") or result.get("queued")):
+            return False        # the task deck: counts, not a list
         for v in result.values():
             if isinstance(v, list) and v:
                 return False
@@ -658,6 +661,7 @@ def _run_pipe_locked(pipe: Pipe, *, db_path: str, deliver: Callable[[str], None]
     res: dict[str, Any] = {"id": run_id, "pipe": pipe.name, "trigger": trigger,
                            "status": "error", "rendered_by": None, "cost_usd": 0.0,
                            "error": None, "chars": 0}
+    delivered_text: Optional[str] = None
     delivering = False
     try:
         raw = {t: TOOLS[t](db_path, now) for t in pipe.tools}
@@ -681,10 +685,17 @@ def _run_pipe_locked(pipe: Pipe, *, db_path: str, deliver: Callable[[str], None]
             item_ids: Optional[list[int]] = [] if buttons else None
             undo_items: Optional[list[dict]] = [] if buttons else None
             proposal_ids: Optional[list[int]] = [] if buttons else None
+            deck_io: Optional[dict] = None
+            if buttons:
+                deck_io = {}
+                addr = (raw.get("task_proposals") or {}).get("address")
+                if isinstance(addr, dict):
+                    deck_io["address"] = addr
             text, leaked = pipes_cards.render(
                 pipes_cards.title_for(pipe.tools), data, db_path=db_path,
                 today=now.date(), headline=headline, missing=missing, hidden=hidden,
-                buttons=item_ids, undo_items=undo_items, proposals=proposal_ids)
+                buttons=item_ids, undo_items=undo_items, proposals=proposal_ids,
+                deck=deck_io)
             # Second line: a stop word must not survive message assembly either.
             leaked = leaked or pipes_privacy.leaked_words(html.unescape(text))
             if missing:
@@ -701,11 +712,18 @@ def _run_pipe_locked(pipe: Pipe, *, db_path: str, deliver: Callable[[str], None]
                 kb = (brief_actions.keyboard(item_ids or [], undo_items,
                                              proposal_ids=frozenset(proposal_ids or ()))
                       if item_ids or undo_items else None)
+                deck_kb = (deck_io or {}).get("keyboard")
+                if deck_kb:
+                    kb = {"inline_keyboard": [*((kb or {}).get("inline_keyboard") or []),
+                                              *deck_kb["inline_keyboard"]]}
                 if kb:
                     deliver(text, reply_markup=kb)
                 else:
                     deliver(text)
                 res.update(status="ok", chars=len(text))
+                delivered_text = text
+                if (deck_io or {}).get("seen") is not None:
+                    _mark_card_seen(db_path, deck_io["seen"], now)
                 if proposal_ids:
                     _after_deliver(pipe, db_path, proposal_ids, now)
     except pipes_privacy.PrivacyError as e:
@@ -724,13 +742,23 @@ def _run_pipe_locked(pipe: Pipe, *, db_path: str, deliver: Callable[[str], None]
     with _connect(db_path) as conn:
         conn.execute(
             "UPDATE pipe_runs SET finished_at=?, status=?, rendered_by=?, cost_usd=?, "
-            "error=?, chars=? WHERE id=?",
+            "error=?, chars=?, text=? WHERE id=?",
             (_ts(now + (datetime.now() - t0)), res["status"], res["rendered_by"], res["cost_usd"],
-             res["error"], res["chars"], run_id))
+             res["error"], res["chars"],
+             delivered_text if res["status"] == "ok" else None, run_id))
     _publish_run(res)
     logger.info("Pipe %s (%s): %s, %s, %s chars", pipe.name, trigger, res["status"],
                 res["rendered_by"] or "-", res["chars"])
     return res
+
+
+def _mark_card_seen(db_path: str, item_id: int, now: datetime) -> None:
+    """The first deck card went out in chat: only now does its proposal clock start."""
+    from app.services import task_deck
+    try:
+        task_deck.mark_seen(db_path, item_id, source="bot", today=now.date())
+    except Exception as e:  # noqa: BLE001 - delivered; the press marks it on the next screen
+        logger.warning("Task deck: card %s not marked seen (%s)", item_id, type(e).__name__)
 
 
 def _after_deliver(pipe: Pipe, db_path: str, ids: list[int], now: datetime) -> None:

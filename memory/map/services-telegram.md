@@ -1,6 +1,10 @@
 # services — Telegram: threads, dossiers, tasks, questions
 
-last-verified: 2026-10-28 (task-approval 4.35.0: tg_tasks writer); 2026-10-25 (mcp-telegram-automation 4.31.0: telegram_chats.py)
+last-verified: 2026-11-13 (4.47.2 pictures_allow_claude); 2026-11-12 (4.47.0 parse_doc_media); 2026-10-28 (task-approval 4.35.0: tg_tasks writer); 2026-10-25 (mcp-telegram-automation 4.31.0: telegram_chats.py)
+
+4.47.0: a Telegram `document` message is parsed by `blueprints/telegram.py:parse_doc_media(path, *, db_path, allow_claude=True, recording_probe=None)` (`:269`; parser -> `describe_tabular` -> `document_ingest.describe_visuals`; called from `_parse_media` :317, which passes `allow_claude=pictures_allow_claude(db_path, chat_id)` :330),
+4.47.2: `pictures_allow_claude(db_path, chat_id)` (`:284`) keeps document pictures local (False) for a positive id, `chat_type='user'`, a chat under a private direction (`privacy.private_category_ids`), an unparsable id or a failed lookup (read-only, fail closed); a chat with no `tg_monitored_chats` row is ALLOWED (`:309`).
+so PDF/PPTX pictures are described on live ingest; `doc_visuals_pass --kind telegram` rewrites old rows (caption = text before the stored body, `_split_caption`) and re-indexes in-process. See `services-media.md`.
 
 Part of `app/services/*`; hub — [services.md](services.md). Waves 4.5–5.3. Bot/pipes — [services-pipes-bot.md](services-pipes-bot.md);
 entity graph from TG — [services-entities.md](services-entities.md). Sibling channel Gmail (in-process poller, not a child process) —

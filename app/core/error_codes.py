@@ -124,6 +124,17 @@ ERROR_CODES: dict[str, int] = {
     # wave4-client-calls: "what did I miss" live summary
     "AGENT_SESSION": 403,
     "LIVE_BUDGET_EXHAUSTED": 429,
+    # google-workspace-connect: GoogleError codes (app/services/google_auth.py) + the Drive poller
+    "GOOGLE_NOT_CONFIGURED": 400,
+    "GOOGLE_AUTH_FAILED": 409,
+    "GOOGLE_REAUTH_REQUIRED": 409,
+    "GOOGLE_ACCESS_DENIED": 403,
+    "GOOGLE_API_FAILED": 502,
+    "GOOGLE_RATE_LIMITED": 429,
+    "DRIVE_POLLER_OFF": 503,
+    # watched-folders: a folder overlapping a watched one, sync now while the poller is not running
+    "WATCH_FOLDER_OVERLAP": 409,
+    "WATCH_POLLER_OFF": 503,
 }
 
 _BY_STATUS = {

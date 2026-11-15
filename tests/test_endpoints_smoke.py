@@ -490,6 +490,10 @@ class TestApprovalGateCoverage:
         "telegram.tg_enable_chat",
         # k6-calendar-ics: disconnecting a calendar source
         "settings_api.disconnect_calendar",
+        # google-workspace-connect-06: soft disconnect of a Google account
+        "settings_api.disconnect_google",
+        # watched-folders-04: adding and removing a watched local folder
+        "settings_api.add_watch_folder", "settings_api.remove_watch_folder",
     }
     PLAN_A2_AND_EXTRAS = {
         "comments.delete", "bookmarks.delete_bookmark", "bookmarks.delete_saved_search",

@@ -452,6 +452,7 @@ def enrich_transcription(
     model: Optional[str] = None,
     force: bool = False,
     effort: str = "medium",
+    card_force: Optional[bool] = None,
 ) -> dict:
     """Full transcript enrichment = card (Claude) + embeddings (local).
 
@@ -461,6 +462,10 @@ def enrich_transcription(
 
     effort: 'low' for mass backfill (3x faster/cheaper), 'medium' for
     live auto-transcription (quality).
+    card_force: ``force`` for the card phase alone (default: ``force``). A forced
+    backfill passes False for records Claude must not see unasked, so their card
+    phase keeps the "no Claude" mark and the Telegram rule while the embed phase
+    is still forced (no-claude-force-reparse-01).
 
     Returns {"transcription_id", "status", "card": {...}, "embed": {...}}.
     status: "done" if at least one phase did something, otherwise "skipped".
@@ -476,7 +481,8 @@ def enrich_transcription(
         return {"transcription_id": transcription_id, "status": "skipped_duplicate",
                 "card": skip, "embed": skip}
 
-    card_res = _enrich_card(db_path, transcription_id, model=model, force=force, effort=effort) \
+    card_force = force if card_force is None else card_force
+    card_res = _enrich_card(db_path, transcription_id, model=model, force=card_force, effort=effort) \
         if text_polishing.is_available() else {"status": "unavailable"}
 
     embed_res = embeddings.chunk_and_embed_transcription(db_path, transcription_id, force=force) \
@@ -648,12 +654,17 @@ def backfill(
     Idempotent — skips already enriched ones (if force=False). An error on one
     transcript does not break the whole pass (logged, counted in failed).
     """
+    guarded: set = set()
     if force:
         with get_db_connection(db_path) as conn:
-            ids = [r["id"] for r in conn.execute(
-                "SELECT id FROM transcriptions WHERE deleted_at IS NULL "
+            rows = conn.execute(
+                "SELECT id, source_type, mail_enrich FROM transcriptions WHERE deleted_at IS NULL "
                 "AND duplicate_of IS NULL ORDER BY id"
-            ).fetchall()]
+            ).fetchall()
+        ids = [r["id"] for r in rows]
+        # "regenerate everything" is an archive-wide pass, not the owner asking for one record:
+        # the "no Claude" mark and Telegram's embed-only rule hold for its card phase
+        guarded = {r["id"] for r in rows if r["mail_enrich"] == 0 or r["source_type"] == "telegram"}
         if limit:
             ids = ids[:limit]
     else:
@@ -668,7 +679,8 @@ def backfill(
             logger.info("[backfill] cancelled at %d/%d", i, total)
             break
         try:
-            res = enrich_transcription(db_path, tid, model=model, force=force, effort=effort)
+            res = enrich_transcription(db_path, tid, model=model, force=force, effort=effort,
+                                       card_force=False if tid in guarded else None)
             if res["status"] == "done":
                 done += 1
             else:

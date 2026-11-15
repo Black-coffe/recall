@@ -127,40 +127,57 @@ def _clean(text: str) -> str:
     return " ".join((text or "").split()).strip()
 
 
-def _describe_local(image_path: str, *, timeout: Optional[float]) -> str:
+def _clean_lines(text: str) -> str:
+    """Markdown-safe cleanup: keeps line breaks, trims line ends, at most one blank line in a row."""
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        line = line.rstrip()
+        if not line and (not out or not out[-1]):
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _describe_local(image_path: str, *, timeout: Optional[float],
+                    model: Optional[str] = None, prompt: Optional[str] = None,
+                    max_tokens: Optional[int] = None, keep_lines: bool = False) -> str:
     from app.services import local_llm
     b64, _ = _read_image_b64(image_path)
     resp = local_llm.generate(
-        _PROMPT,
+        prompt or _PROMPT,
         images=[b64],
-        model=VISION_MODEL_LOCAL,
-        max_tokens=_MAX_TOKENS,
+        model=model or VISION_MODEL_LOCAL,
+        max_tokens=max_tokens or _MAX_TOKENS,
         temperature=0.0,
         timeout=timeout or VISION_TIMEOUT,
         keep_alive=VISION_KEEPALIVE,
     )
-    return _clean(resp.get("response") or "")
+    return (_clean_lines if keep_lines else _clean)(resp.get("response") or "")
 
 
-def _describe_claude(image_path: str, *, timeout: Optional[float]) -> str:
+def _describe_claude(image_path: str, *, timeout: Optional[float],
+                     model: Optional[str] = None, prompt: Optional[str] = None,
+                     max_tokens: Optional[int] = None, keep_lines: bool = False) -> str:
     b64, media_type = _read_image_b64(image_path)
     from app.services import text_polishing
     client = text_polishing._get_client()  # lazy; raises if no ANTHROPIC_API_KEY
     # Haiku 4.5 — without thinking/effort/temperature: a minimal vision call.
     msg = client.with_options(timeout=timeout or VISION_TIMEOUT).messages.create(
-        model=VISION_MODEL_CLAUDE,
-        max_tokens=_MAX_TOKENS,
+        model=model or VISION_MODEL_CLAUDE,
+        max_tokens=max_tokens or _MAX_TOKENS,
         messages=[{
             "role": "user",
             "content": [
                 {"type": "image", "source": {
                     "type": "base64", "media_type": media_type, "data": b64,
                 }},
-                {"type": "text", "text": _PROMPT},
+                {"type": "text", "text": prompt or _PROMPT},
             ],
         }],
     )
     parts = [b.text for b in msg.content if getattr(b, "type", None) == "text"]
+    if keep_lines:
+        return _clean_lines("\n".join(parts))
     return _clean(" ".join(parts))
 
 
@@ -169,10 +186,19 @@ def describe_frame(
     *,
     backend: Optional[str] = None,
     timeout: Optional[float] = None,
+    model: Optional[str] = None,
+    prompt: Optional[str] = None,
+    max_tokens: Optional[int] = None,
+    keep_lines: bool = False,
 ) -> str:
     """Returns a short description of "what is shown on screen", or ``''`` on any
     error / if the backend is disabled. Best-effort — NEVER raises (one bad
-    frame must not break the whole video analysis)."""
+    frame must not break the whole video analysis).
+
+    ``model`` / ``prompt`` (doc-visuals): override the selected backend's model and the
+    instruction for one call; ``None`` keeps today's values (``VISION_MODEL_*``, the frame prompt).
+    ``max_tokens`` overrides the frame cap and ``keep_lines`` keeps the answer's line breaks
+    (markdown) instead of collapsing it to one line (doc-visuals repair round 1)."""
     b = _backend(backend)
     if b == "off":
         return ""
@@ -180,8 +206,10 @@ def describe_frame(
         return ""
     try:
         if b == "claude":
-            return _describe_claude(image_path, timeout=timeout)
-        return _describe_local(image_path, timeout=timeout)
+            return _describe_claude(image_path, timeout=timeout, model=model, prompt=prompt,
+                                    max_tokens=max_tokens, keep_lines=keep_lines)
+        return _describe_local(image_path, timeout=timeout, model=model, prompt=prompt,
+                               max_tokens=max_tokens, keep_lines=keep_lines)
     except Exception:
         logger.debug("[video_vision] describe_frame failed (backend=%s) for %s",
                      b, image_path, exc_info=True)

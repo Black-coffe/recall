@@ -115,6 +115,10 @@
 // v96 — bookmark clip button on the transcript page; /record consent line and "What did I miss";
 //       /copilot review screen (views/copilot.js, i18n/copilot.js, .rc-cpr* styles).
 // v97 — Settings → Calendars: step-by-step Google guide (.rc-calguide*, /static/img/calendar-guide/).
+// v98 — Telegram Mini App page /tg/ is never cached nor served the SPA shell.
+// v99 — counts: entity type chips (/entities) and the speakers total (/speakers).
+// v100 — /speakers: "Ви" can be selected for a merge and is then the only keeper.
+// v102 — settings: Google section (accounts, Drive toggle, gated disconnect); mail: Google badge and Settings link.
 //
 // CHECKLIST for a version bump (minimum manual work, no build step):
 //   1. An edit in JS/CSS under /static/ → just increase VERSION below + add a
@@ -126,7 +130,7 @@
 //   3. A new asset with NO tag in shell.html (an icon from
 //      manifest.webmanifest, another file that only JS references
 //      by a string) → add it by hand to FALLBACK_SHELL below.
-const VERSION = 'recall-v97';
+const VERSION = 'recall-v103';
 const STATIC_CACHE = `recall-static-${VERSION}`;
 const RUNTIME_CACHE = `recall-runtime-${VERSION}`;
 
@@ -221,6 +225,9 @@ self.addEventListener('fetch', (event) => {
 
     // One-time secret pages: never cached, never served from cache.
     if (url.pathname.startsWith('/connect/')) return;
+
+    // Telegram Mini App: its own page and headers, never cached, never the SPA shell.
+    if (url.pathname.startsWith('/tg/') || url.pathname.startsWith('/api/tg/')) return;
 
     // HTML navigation (the root or a direct entry into /something) — network-first with a fallback to '/'.
     if (req.mode === 'navigate' || accept.includes('text/html')) {

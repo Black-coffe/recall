@@ -61,6 +61,11 @@ class TestPricingSync:
             "the cost estimate will quietly fall back to DEFAULT_PRICE_MODEL"
         )
 
+    def test_haiku_5_5_has_the_brief_price(self):
+        # doc-visuals-03 (plan C4): document pictures default to Haiku 5.5.
+        assert pricing.MODEL_PRICES["claude-haiku-5-5"] == (0.10, 0.50)
+        assert pricing.estimate_cost("claude-haiku-5-5", 1_000_000, 1_000_000) == pytest.approx(0.60)
+
     def test_opus_4_8_price_is_not_the_old_wrong_value(self):
         # Was (15.0, 75.0) — taken from who knows where, diverging from Anthropic rates.
         assert pricing.MODEL_PRICES["claude-opus-4-8"] != (15.0, 75.0)

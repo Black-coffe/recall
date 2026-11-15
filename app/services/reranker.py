@@ -48,6 +48,14 @@ logger = logging.getLogger(__name__)
 # / experiments with another model.
 RERANK_MODEL = os.environ.get("RECALL_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
 
+# Input length ceiling in tokens. CrossEncoder with max_length=None truncates only
+# at the tokenizer's model_max_length (8192 for bge-reranker-v2-m3) and pads the
+# whole batch to its longest pair, so one oversized chunk in the pool (the archive
+# has chunks of millions of characters) blows the batch up to 8192 tokens: on
+# 2026-11-12 the eval gate filled 24 GB of VRAM and stalled. 1024 matches
+# EMBED_MAX_SEQ and keeps scores unchanged for ~a share of the chunks. <= 0 = no cap.
+RERANK_MAX_LENGTH = int(os.environ.get("RERANK_MAX_LENGTH", "1024"))
+
 _model = None
 _model_lock = threading.Lock()
 _unavailable_reason: Optional[str] = None
@@ -88,7 +96,8 @@ def _get_model():
         # has ONLY model.safetensors (checked: there is no pytorch_model.bin), so this is declarative,
         # but explicitly insures against transformers>=4.56, which blocks torch.load(.bin) on torch<2.6
         # (CVE-2025-32434), if someone ever switches RECALL_RERANK_MODEL to a .bin-only repo.
-        _model = CrossEncoder(RERANK_MODEL, device=device,
+        max_length = RERANK_MAX_LENGTH if RERANK_MAX_LENGTH > 0 else None
+        _model = CrossEncoder(RERANK_MODEL, device=device, max_length=max_length,
                               automodel_args={"use_safetensors": True})
         logger.info("[reranker] Model ready in %.1fs", time.time() - t0)
         return _model

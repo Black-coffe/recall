@@ -1464,7 +1464,9 @@ def export_transcript(format):
     For unnamed labels - the fallback 'Спікер N' (by order of appearance).
     """
     data = request.json
-    text = data.get('text', '')
+    # The SPA posts the whole record, whose text field is `transcript_text`;
+    # an explicit `text` (the polished view, API callers) still wins.
+    text = data.get('text') or data.get('transcript_text') or ''
     segments = data.get('segments', [])
     # editable-title-description-02: the heading in the content and the name of the
     # generated file - display_name (title → source_name → «Запис #id»);

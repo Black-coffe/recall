@@ -1456,3 +1456,35 @@ def test_gate_baseline_without_rerank_not_compared_to_rerank_run(db, tmp_path, m
     gate.main(["--golden", golden, "--db", db, "--k", "2", "--min-recall", "2=0.9",
                "--rerank", "--baseline", str(base)])
     assert "does not match" in capsys.readouterr().err
+
+
+def test_gate_imports_config_before_embeddings():
+    """`config` loads .env; it must have FINISHED loading it before
+    `app.services.embeddings` freezes EMBED_VERSION, or the gate searches a stale
+    vector epoch. `config` enters sys.modules before its body runs (it imports
+    app.core.settings above load_dotenv), so key order is not enough: a meta-path
+    hook records, at the moment embeddings is imported, whether `config.Config`
+    (defined after load_dotenv) already exists. No real .env is needed."""
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parent.parent
+    code = (
+        "import sys\n"
+        "seen = []\n"
+        "class Probe:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'app.services.embeddings':\n"
+        "            seen.append(hasattr(sys.modules.get('config'), 'Config'))\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, Probe())\n"
+        "import evals.gate\n"
+        "assert seen, 'embeddings not imported'\n"
+        "print(seen[0])\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "EMBED_VERSION"}
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, env=env,
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == "True", \
+        ".env (config) not loaded before app.services.embeddings was imported"

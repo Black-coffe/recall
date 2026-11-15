@@ -79,6 +79,8 @@ from app.blueprints.comments import comments_bp as _comments_bp
 from app.blueprints.mail import mail_bp as _mail_bp
 from app.blueprints.connect import connect_bp as _connect_bp
 from app.blueprints.automation import automation_bp as _automation_bp
+from app.blueprints.miniapp import miniapp_bp as _miniapp_bp, PAGE_PATHS as _MINIAPP_PAGE_PATHS
+from app.blueprints.home import home_bp as _home_bp
 
 
 def get_db_connection():
@@ -1102,7 +1104,9 @@ _CSP_POLICY = (
 @app.after_request
 def _add_security_headers(response):
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
-    response.headers.setdefault('X-Frame-Options', 'DENY')
+    # The Telegram Mini App page is framed by Telegram Web; it sets its own CSP with frame-ancestors.
+    if request.path not in _MINIAPP_PAGE_PATHS:
+        response.headers.setdefault('X-Frame-Options', 'DENY')
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
     response.headers.setdefault(
         'Permissions-Policy',
@@ -1135,6 +1139,8 @@ app.register_blueprint(_comments_bp)
 app.register_blueprint(_mail_bp)
 app.register_blueprint(_connect_bp)
 app.register_blueprint(_automation_bp)
+app.register_blueprint(_miniapp_bp)
+app.register_blueprint(_home_bp)
 
 # T1.2 (Wave 1): a single before_request authentication gate for all /api/*
 # (except /api/health). A centralized point instead of a decorator on each of
@@ -1396,6 +1402,40 @@ def _maybe_start_calendar():
         logger.warning("Calendar poller failed to start: %s", e, exc_info=True)
 
 
+def _maybe_start_drive():
+    """Google Drive poller (app/services/google_drive.py, google-workspace-connect-05).
+
+    Only under ``__main__``, never under pytest. Always started so the per-account Drive switch
+    can trigger a sync; ``GOOGLE_DRIVE_ENABLED=0`` stops only the periodic poll. A start failure
+    is a warning; the app still boots."""
+    try:
+        from app.services.google_drive import DrivePoller
+
+        poller = DrivePoller(app.config['DATABASE'])
+        app.extensions['drive_poller'] = poller
+        poller.start()
+    except Exception as e:
+        app.extensions.pop('drive_poller', None)
+        logger.warning("Drive poller failed to start: %s", e, exc_info=True)
+
+
+def _maybe_start_watch():
+    """Watched-folder poller (app/services/watch_sync.py, watched-folders-03).
+
+    Only under ``__main__``, never under pytest. Always started so "sync now" and a new folder
+    can trigger a pass; ``WATCH_ENABLED=0`` stops only the periodic poll. A start failure is a
+    warning; the app still boots."""
+    try:
+        from app.services.watch_sync import WatchPoller
+
+        poller = WatchPoller(app.config['DATABASE'])
+        app.extensions['watch_poller'] = poller
+        poller.start()
+    except Exception as e:
+        app.extensions.pop('watch_poller', None)
+        logger.warning("Watch poller failed to start: %s", e, exc_info=True)
+
+
 def _maybe_start_meeting_brief():
     """Pre-meeting brief ticker (app/services/meeting_brief.py, wave4-client-calls).
 
@@ -1460,6 +1500,8 @@ if __name__ == '__main__':
         _maybe_start_pipes()
         _maybe_start_mail()
         _maybe_start_calendar()
+        _maybe_start_drive()
+        _maybe_start_watch()
         _maybe_start_meeting_brief()
     # threaded=True for SSE: each connection in its own thread, does not block the others.
     app.run(debug=debug_mode, host=host, port=cfg.PORT, threaded=True)

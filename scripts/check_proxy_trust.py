@@ -40,6 +40,9 @@ def _code(client, ip=None) -> int:
 
 def main(argv: list[str]) -> int:
     target = Path(argv[1]) if len(argv) > 1 else ROOT / "app" / "core" / "auth.py"
+    if target.resolve() == (ROOT / "app.py").resolve():
+        # app.py is on the card's paths, but the gate it registers lives in auth.py: check that.
+        target = ROOT / "app" / "core" / "auth.py"
     import logging
     logging.disable(logging.CRITICAL)
     for k in ("RECALL_LOCAL_TRUSTED", "RECALL_API_KEY", "RECALL_PROXY_ALLOWED_IPS"):

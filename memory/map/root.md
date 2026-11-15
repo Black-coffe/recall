@@ -1,6 +1,6 @@
 # root — core: app.py boot, config, state, whisper
 
-last-verified: 2026-10-28 (wave2-recording-calls 4.36.0: settings registry +2, call watcher wiring, gain in finalize callback, comtypes quieting; other line numbers not re-swept); 2026-10-28 (task-approval 4.35.0: settings registry count only); 2026-10-26 (k6-calendar-ics 4.34.0: `_maybe_start_calendar`, Calendar settings; other app.py line numbers shifted, trust names); 2026-10-25 (mcp-telegram-automation 4.31.0: call watcher publisher only; other app.py line numbers :1000+ shifted, trust names); 2026-10-21 (mcp-pipeline 4.27.0: whisper_manager_new section only; app.py/config unchanged by it); 2026-10-19 (autosave wiring; app.py line numbers not re-swept except the autosave ones)
+last-verified: 2026-11-09 (4.41.0: 20 blueprints, `_home_bp` imported :83 and registered :1143); 2026-11-02 (tg-task-miniapp 4.39.0: 19 blueprints, `miniapp_bp` + X-Frame-Options skip, auth gate initData branch, conftest key scrub; other app.py line numbers not re-swept); 2026-10-28 (wave2-recording-calls 4.36.0: settings registry +2, call watcher wiring, gain in finalize callback, comtypes quieting; other line numbers not re-swept); 2026-10-28 (task-approval 4.35.0: settings registry count only); 2026-10-26 (k6-calendar-ics 4.34.0: `_maybe_start_calendar`, Calendar settings; other app.py line numbers shifted, trust names); 2026-10-25 (mcp-telegram-automation 4.31.0: call watcher publisher only; other app.py line numbers :1000+ shifted, trust names); 2026-10-21 (mcp-pipeline 4.27.0: whisper_manager_new section only; app.py/config unchanged by it); 2026-10-19 (autosave wiring; app.py line numbers not re-swept except the autosave ones)
 Adjacent slice: `root-processes.md` (telegram_*, mcp_server.py).
 
 ## app.py
@@ -12,9 +12,9 @@ Adjacent slice: `root-processes.md` (telegram_*, mcp_server.py).
 **Types:** `ThreadSafeProgressStore` :96 (LRU 100 + SSE), `ThreadSafeProcessLogs` :175. All singletons are assembled here → `app.state.init()`.
 **Hooks (4.22.0):** after the blueprints `_auth.register` :1091, then `approval_gate.register` :1094 (D routes need a native dialog), then
 `audit_hooks.register` :1097 (`mcp_actions` row per non-GET request); boot purge `retention.purge_mcp_actions` :934 (90 days).
-**Blueprints:** 18 registered at :1067-1084; `connect_bp` (4.19.0, `/connect/...`, outside `/api/` so the auth gate
-does not see it; it guards itself, `blueprints.md` § connect.py) and the last, `automation_bp` (4.20.0, `/api/automation/events`).
-CSP `form-action 'self'` :1044.
+**Blueprints:** 19 registered at :1123-1141 (imports :64-82); `connect_bp` (4.19.0, `/connect/...`, outside `/api/` so the auth gate
+does not see it; it guards itself, `blueprints.md` § connect.py), `automation_bp` (4.20.0) and the last, `miniapp_bp` (4.39.0, `/tg/app`, `/tg/app/ping`, `/api/tg/deck*`).
+`_add_security_headers` (:1103): `X-Frame-Options: DENY` is set for every path EXCEPT `miniapp.PAGE_PATHS` (imported as `_MINIAPP_PAGE_PATHS`; the page sets its own CSP `frame-ancestors`, Telegram Web frames it). CSP `form-action 'self'`.
 **Gotchas:**
 - telegram_listener is spawned once (gate `WERKZEUG_RUN_MAIN`); SSE publishing happens outside the lock; CSP on HTML only.
 - `RecordingService(max_active=cfg.RECORDING_MAX_ACTIVE, app_source_factory=...)` :847; `_app_source_factory` :842 builds
@@ -30,6 +30,8 @@ CSP `form-action 'self'` :1044.
   (`POST /api/mail/sync` then 503 `MAIL_POLLER_OFF`). Logic — `services-mail.md`.
 - Calendar (4.34.0): `_maybe_start_calendar` :1358 (called under `__main__`, :1417); `CALENDAR_SYNC_ENABLED=0` -> log line, no thread; else `CalendarPoller(app.config['DATABASE'])`
   -> `app.extensions['calendar_poller']`; a start failure pops the key and warns (`POST /api/settings/calendars/<id>/sync` then 503 `CALENDAR_POLLER_OFF`). Logic — `services-calendar.md`.
+- Drive (4.42.0): `_maybe_start_drive` (`app.py:1405`, called under `__main__` :1486) always starts `DrivePoller` -> `extensions['drive_poller']` (`GOOGLE_DRIVE_ENABLED=0` stops only the periodic poll); failure pops the key and warns. Settings `GOOGLE_DRIVE_ENABLED|POLL_MINUTES|DAYS|MAX_MB` group "Google" (`app/core/settings.py:384`). Line numbers of the other `_maybe_start_*` above are from before 4.42.0. Logic — `services-mail.md`.
+- Watched folders (4.44.0): `_maybe_start_watch` (`app.py:1422`, called under `__main__` :1504) always starts `WatchPoller` -> `extensions['watch_poller']`; failure pops the key and warns; migration v63 (`app/db/migrations.py:2438`; `watched_folders`, `watched_files`). Logic — `services-watch.md`.
 - Call watcher (K2): `_maybe_start_call_watcher` :1244 passes `publisher=lambda event, data: sse_broker.publish("system:calls", event, data)` (:1314, 4.31.0) -> ring channel read by MCP `wait_for`; 4.36.0 also `action=RECORDING_AUTOPROMPT_ACTION`, `auto_record_fn=_auto_record` (:1295, only when action is `record`; wraps `recording.start_call_recording(exe, started_by='auto_call')` in `app.app_context()`) and `reprompt_minutes` (:1318); `CallWatcher` -> `app.extensions['call_watcher']` (:1323, also read by `automation.py` status). The finalize callback passes `manifest_gain(...)` as `mic_gain_db`/`system_gain_db` (:702-713). `comtypes` joins the logger-quieting loop (:291, WARNING); not Windows / no pycaw / `RECORDING_AUTOPROMPT=0` / no `recording_service` -> log line and exit.
 - Pipes (K4/K5): `PIPES_ENABLED=0` -> exit. `PipeScheduler(...)` :1272 -> `app.extensions['pipe_scheduler']`; with `tg_bot.is_configured()` `ButtonPoller` :1284 -> `app.extensions['brief_buttons']`. Logic — `services.md`.
 **Робота (`app.state.робота`, read by `GET /api/ready`, formula in `blueprints.md`):** keys
@@ -52,7 +54,7 @@ CSP `form-action 'self'` :1044.
   "always")`, also sets `os.environ`), `unset_env_var`. Callers: `settings_api.py`, `settings_secrets.py`, `config.py`. Stdlib + python-dotenv.
 - `WHISPER_MAX_PARALLEL=1`: `WhisperModel.transcribe()` is not thread-safe on a shared handle (>1 → crash 0xC0000409).
 **Registry (`app/core/settings.py`):** the single source of 182 env flags (4.36.0: +`RECORDING_AUTOPROMPT_ACTION` prompt|record, +`RECORDING_AUTOPROMPT_REPROMPT_MIN`=10, `telegram.exe` dropped from the `RECORDING_AUTOPROMPT_APPS` default; 4.35.0: +`TASK_PROPOSAL_MIN_CONFIDENCE`=0.6, group "Task proposals", `settings.py:455`; 4.34.0: +`CALENDAR_SYNC_{ENABLED,MINUTES}`; was 177 at 4.23.0: +4 `RECORDING_AUTOSAVE_{SEC,MODEL,LANGUAGE,MIN_CONFIDENCE}` :197-211) (4.20.0 adds `RECALL_MCP_PROFILE` :656) (+`RECALL_UI_LANG` `auto|uk|en`, :77; `tests/conftest.py:14`
-forces `auto` in every test, because the owner's `.env` is loaded by `config.py`/`app.py`) (count by `^    Setting(`): `REGISTRY`, `by_name()`,
+forces `auto` in every test, because the owner's `.env` is loaded by `config.py`/`app.py`; 4.39.0: the autouse `_no_owner_api_key` fixture imports `config` first, then `delenv("ANTHROPIC_API_KEY")`, so no test sees the owner's key — a test that needs one sets it) (count by `^    Setting(`): `REGISTRY`, `by_name()`,
 `env/env_bool/env_int/env_float`, `profile()`, `render_env_example()` (CLI `python -m app.core.settings env-example`).
 Setting descriptions are English (4.17.0). No heavy dependencies (does not import `app.*`/`flask`/`torch`/`config`). Groups: `«Труби»` (`PIPES_ENABLED`=0, `PIPES_RETRY_MINUTES`,
 `PIPES_RETRY_MAX`, `PIPES_MODEL`, `TELEGRAM_BOT_TOKEN` secret, `TELEGRAM_BOT_CHAT_ID`); `RECALL_PUBLIC_URL`; `«Auth / доступ»`,
@@ -66,7 +68,7 @@ proxied (`_proxied_client`, `auth.py:100`): let through only if the single XFF a
 :134) is local-trusted only with a loopback `Host` (`host_ok` :130; DNS rebinding -> 401 on `/api/*`), and a non-GET one with a foreign
 `Origin` gets 403 `ORIGIN_REJECTED` (`origin_ok` :139; `Origin: null` only with `Sec-Fetch-Site` same-origin/none; gate :230). Per-boot UI token:
 `ui_token()` :110, header `X-Recall-UI` (`UI_TOKEN_HEADER` :103), `classify_request()` :114 -> `("ui","ui_token")` or `("unknown",None)`;
-`X-Recall-Actor` never changes it; since 4.22.0 the approval gate reads the class (D ceilings, the `ui` line of the dialog; `services-infra.md`). The shell renders it in `<meta name="recall-ui-token">` only when `is_local_trusted()`.
+`X-Recall-Actor` never changes it. 4.39.0: `classify_request()` may also return `("telegram","init_data")` and the gate lets a request through (`auth.py:256`) when `X-Telegram-Init-Data` verifies — ONLY under `/api/tg/` (`MINIAPP_API_PREFIX` :107, `_init_data_state` :118; invalid -> 401 `TG_INIT_DATA_INVALID`; details `services-infra.md`). Since 4.22.0 the approval gate reads the class (D ceilings, the `ui` line of the dialog; `services-infra.md`). The shell renders it in `<meta name="recall-ui-token">` only when `is_local_trusted()`.
 
 ## app/state.py
 **Purpose:** module-level singletons for blueprints without circular imports (single-process).

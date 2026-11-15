@@ -131,3 +131,114 @@ def test_status_counts_records(db):
     st = ma.status(db)
     assert st["accounts"][0]["labels"][0]["records"] == 2
     assert st["accounts"][0]["configured"] is True
+
+
+# ---------------------------------------------------------------- google kind (google-workspace-connect-01)
+
+GADDR = "someone@example.org"
+
+
+@pytest.fixture
+def revokes(monkeypatch):
+    from app.services import google_auth as ga
+    seen = []
+
+    class _Ok:
+        status = 200
+
+        def read(self, n=-1):
+            return b"{}"
+
+        def close(self):
+            pass
+
+    def fake(req, timeout=None):
+        seen.append(req.full_url)
+        return _Ok()
+
+    monkeypatch.setattr(ga, "_urlopen", fake)
+    monkeypatch.setattr(ga, "_tokens", {})
+    return seen
+
+
+def _google_token(addr=GADDR, value="1//rt-mail-accounts-1"):
+    keyring.set_password("Recall Google", addr, value)
+
+
+def test_imap_rows_read_back_as_imap(db):
+    acc = ma.add_account(db, "a@example.com", PW)
+    assert acc["auth_kind"] == "imap" and acc["drive_enabled"] == 0 and acc["drive_synced_at"] is None
+    ma.upsert_folders(db, acc["id"], [{"folder": "INBOX", "display_name": "Inbox"}])
+    ma.update_label(db, ma.list_labels(db, acc["id"])[0]["id"], enabled=True)
+    assert ma.list_accounts(db)[0]["auth_kind"] == "imap"
+    assert ma.enabled_labels(db)[0]["auth_kind"] == "imap"
+    assert ma.status(db)["accounts"][0]["auth_kind"] == "imap"
+    assert ma.get_password("a@example.com") == PW
+
+
+def test_add_google_account_kind_and_configured(db):
+    acc = ma.add_google_account(db, " Someone@Example.org ")
+    assert acc["address"] == GADDR and acc["auth_kind"] == "google" and acc["configured"] is False
+    assert keyring.get_password("Recall Gmail", GADDR) is None
+    _google_token()
+    again = ma.add_google_account(db, GADDR)
+    assert again["id"] == acc["id"] and again["configured"] is True
+    assert ma.status(db)["accounts"][0]["configured"] is True
+    assert ma.status(db)["accounts"][0]["auth_kind"] == "google"
+    assert ma.get_password(GADDR, auth_kind="google") is None
+
+
+def test_add_google_account_converts_imap_row(db):
+    imap = ma.add_account(db, GADDR, PW)
+    acc = ma.add_google_account(db, GADDR)
+    assert acc["id"] == imap["id"] and acc["auth_kind"] == "google"
+    assert len(ma.list_accounts(db)) == 1
+    # the app password stays for a switch back, but is never handed out for a google row
+    assert keyring.get_password("Recall Gmail", GADDR) == PW
+    assert ma.get_password(GADDR, auth_kind=acc["auth_kind"]) is None
+
+
+def test_disconnect_google_drops_google_token(db, revokes):
+    acc = ma.add_google_account(db, GADDR)
+    _google_token()
+    ma.set_drive_enabled(db, acc["id"], True)
+    ma.upsert_folders(db, acc["id"], [{"folder": "INBOX", "display_name": "Inbox"}])
+    lid = ma.list_labels(db, acc["id"])[0]["id"]
+    ma.update_label(db, lid, enabled=True)
+    assert ma.disconnect_account(db, acc["id"]) == [lid]
+    assert keyring.get_password("Recall Google", GADDR) is None
+    assert any("revoke" in u for u in revokes)
+    after = ma.list_accounts(db)[0]
+    assert after["configured"] is False and after["drive_enabled"] == 0
+
+
+def test_delete_google_drops_google_token(db, revokes):
+    acc = ma.add_google_account(db, GADDR)
+    _google_token()
+    assert ma.delete_account(db, acc["id"]) is True
+    assert keyring.get_password("Recall Google", GADDR) is None
+    assert ma.list_accounts(db) == []
+
+
+def test_drive_flag_and_sync_round_trip(db):
+    acc = ma.add_google_account(db, GADDR)
+    assert ma.set_drive_enabled(db, acc["id"], True)["drive_enabled"] == 1
+    ma.record_drive_sync(db, acc["id"], synced_at="2026-11-09T10:00:00Z")
+    row = ma.list_accounts(db)[0]
+    assert row["drive_synced_at"] == "2026-11-09T10:00:00Z" and row["last_error_code"] is None
+    ma.record_drive_sync(db, acc["id"], synced_at="2026-11-09T11:00:00Z", error_code="GOOGLE_RATE_LIMITED")
+    row = ma.list_accounts(db)[0]
+    assert row["drive_synced_at"] == "2026-11-09T10:00:00Z" and row["last_error_code"] == "GOOGLE_RATE_LIMITED"
+    assert ma.set_drive_enabled(db, acc["id"], False)["drive_enabled"] == 0
+    assert ma.set_drive_enabled(db, 9999, True) is None
+
+
+def test_label_cursor_ms_round_trip(db):
+    acc = ma.add_google_account(db, GADDR)
+    ma.upsert_folders(db, acc["id"], [{"folder": "INBOX", "display_name": "Inbox"}])
+    lid = ma.list_labels(db, acc["id"])[0]["id"]
+    ma.update_label(db, lid, enabled=True)
+    assert ma.enabled_labels(db)[0]["cursor_ms"] is None
+    ma.record_label_sync(db, lid, cursor_ms=1762682400000)
+    en = ma.enabled_labels(db)[0]
+    assert en["cursor_ms"] == 1762682400000 and en["auth_kind"] == "google"

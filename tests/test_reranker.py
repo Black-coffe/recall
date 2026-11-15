@@ -121,3 +121,43 @@ def test_rerank_model_failure_returns_unchanged(monkeypatch, caplog):
 
     assert out == candidates
     assert "Rerank error" in caplog.text
+
+
+# ============================================================
+# Input length cap (rerank-max-length)
+# ============================================================
+
+def _fake_stack(monkeypatch):
+    """Fake torch + sentence_transformers in sys.modules: the loader is exercised
+    without a real model or a torch import. Returns the list of CrossEncoder kwargs."""
+    import sys
+    import types
+
+    built: list[dict] = []
+
+    class CapturingCrossEncoder:
+        def __init__(self, name, **kwargs):
+            built.append({"name": name, **kwargs})
+
+    fake_st = types.ModuleType("sentence_transformers")
+    fake_st.CrossEncoder = CapturingCrossEncoder
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    return built
+
+
+def test_get_model_caps_input_length_by_default(monkeypatch):
+    """Without a cap the tokenizer pads a batch to the model's 8192 tokens when one
+    oversized chunk is in the pool (2026-11-12: the eval gate filled 24 GB of VRAM)."""
+    built = _fake_stack(monkeypatch)
+    reranker._get_model()
+    assert built and built[0]["max_length"] == 1024, built
+
+
+def test_get_model_non_positive_cap_means_model_limit(monkeypatch):
+    built = _fake_stack(monkeypatch)
+    monkeypatch.setattr(reranker, "RERANK_MAX_LENGTH", 0)
+    reranker._get_model()
+    assert built and built[0]["max_length"] is None, built

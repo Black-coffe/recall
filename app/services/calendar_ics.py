@@ -30,6 +30,8 @@ import keyring
 import keyring.errors
 
 from app.core import settings
+from app.services import google_auth
+from app.services.google_auth import GoogleError
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,8 @@ FETCH_TIMEOUT_SEC = 30
 MAX_FEED_BYTES = 20 * 1024 * 1024
 LABEL_MAX = 60
 DEFAULT_WINDOW_DAYS = 30
+GOOGLE = "google"          # calendar_sources.kind of a Google account's primary calendar
+GOOGLE_HOST = "www.googleapis.com"
 
 # CalendarError codes
 BAD_URL = "CALENDAR_BAD_URL"
@@ -226,7 +230,11 @@ def _source_row(row, check_keyring: bool = True) -> dict:
     d = dict(row)
     d["enabled"] = bool(d["enabled"])
     if check_keyring:
-        d["configured"] = keyring.get_password(KEYRING_SERVICE, _keyring_user(d["label"])) is not None
+        if d.get("kind") == GOOGLE:
+            # A Google source has no entry of its own: the account's refresh token is the credential.
+            d["configured"] = google_auth.has_token(d["label"])
+        else:
+            d["configured"] = keyring.get_password(KEYRING_SERVICE, _keyring_user(d["label"])) is not None
     return d
 
 
@@ -298,12 +306,86 @@ def connect_source(db_path: str, label: str, url: str, *,
     return {"source_id": source_id, "label": name, **result}
 
 
-def disconnect_source(db_path: str, source_id: int) -> bool:
-    """Remove the source, its events and its keyring entry; recordings drop their binding."""
+def connect_google_source(db_path: str, account_id: int, address: str) -> dict:
+    """One ``kind='google'`` source per address (label = the address), enabled. No keyring, no
+    trial fetch: the caller triggers the first sync. A repeat reuses and re-enables the row.
+
+    An iCal source already labelled with the address is taken over (plan A18): it is disabled
+    with its events kept, so they are not doubled, and renamed to free the UNIQUE label; its
+    keyring entry follows the new label."""
+    label = normalize_label(address).lower()
+    if not label:
+        raise ValueError("empty address")
+    _retire_ical_source(db_path, label)
     with _db(db_path) as conn:
-        row = conn.execute("SELECT label FROM calendar_sources WHERE id = ?", (source_id,)).fetchone()
+        conn.execute("INSERT OR IGNORE INTO calendar_sources (label, host, created_at, kind, account_id) "
+                     "VALUES (?, ?, ?, ?, ?)", (label, GOOGLE_HOST, _utc_iso(_now()), GOOGLE, account_id))
+        row = conn.execute("SELECT id FROM calendar_sources WHERE label = ? AND kind = ?",
+                           (label, GOOGLE)).fetchone()
+        if row is None:
+            # An iCal source already holds this label; it is not converted behind the owner's back.
+            raise ValueError("label taken by an iCal source")
+        conn.execute("UPDATE calendar_sources SET enabled = 1, account_id = ?, last_error = NULL "
+                     "WHERE id = ?", (account_id, row["id"]))
+        conn.commit()
+    return {"source_id": row["id"], "label": label, "kind": GOOGLE}
+
+
+def _retire_ical_source(db_path: str, label: str) -> None:
+    """Disable and rename the iCal source holding ``label``, if any; events stay."""
+    with _db(db_path) as conn:
+        row = conn.execute("SELECT id FROM calendar_sources WHERE label = ? AND kind != ?",
+                           (label, GOOGLE)).fetchone()
+        if row is None:
+            return
+        taken = {r["label"] for r in conn.execute("SELECT label FROM calendar_sources")}
+        new_label, n = f"{label} (iCal)", 2
+        while new_label in taken or _keyring_user(new_label) in {_keyring_user(t) for t in taken}:
+            new_label, n = f"{label} (iCal {n})", n + 1
+        old_user, new_user = _keyring_user(label), _keyring_user(new_label)
+        url = keyring.get_password(KEYRING_SERVICE, old_user)
+        if url is not None:
+            keyring.set_password(KEYRING_SERVICE, new_user, url)
+        try:
+            conn.execute("UPDATE calendar_sources SET label = ?, enabled = 0 WHERE id = ?",
+                         (new_label, row["id"]))
+            conn.commit()
+        except Exception:
+            if url is not None:
+                try:
+                    keyring.delete_password(KEYRING_SERVICE, new_user)
+                except keyring.errors.PasswordDeleteError:
+                    logger.debug("keyring entry already gone during iCal takeover rollback")
+            raise
+    if url is not None:
+        try:
+            keyring.delete_password(KEYRING_SERVICE, old_user)
+        except keyring.errors.PasswordDeleteError:
+            logger.debug("old iCal keyring entry already gone after takeover")
+    logger.info("Calendar: iCal source id=%s disabled, the Google source takes its address", row["id"])
+
+
+def disable_google_source(db_path: str, account_id: int) -> bool:
+    """Soft disconnect of an account's Google sources: events and bindings stay."""
+    with _db(db_path) as conn:
+        n = conn.execute("UPDATE calendar_sources SET enabled = 0 WHERE kind = ? AND account_id = ?",
+                         (GOOGLE, account_id)).rowcount
+        conn.commit()
+    return n > 0
+
+
+def disconnect_source(db_path: str, source_id: int) -> bool:
+    """Remove the source, its events and its keyring entry; recordings drop their binding.
+
+    A Google source is only disabled: its events and the recordings bound to them stay."""
+    with _db(db_path) as conn:
+        row = conn.execute("SELECT label, kind FROM calendar_sources WHERE id = ?", (source_id,)).fetchone()
         if row is None:
             return False
+        if row["kind"] == GOOGLE:
+            conn.execute("UPDATE calendar_sources SET enabled = 0 WHERE id = ?", (source_id,))
+            conn.commit()
+            return True
         ids = "SELECT id FROM calendar_events WHERE source_id = ?"
         for table in ("audio_downloads", "transcriptions"):
             conn.execute(f"UPDATE {table} SET calendar_event_id = NULL "
@@ -326,21 +408,27 @@ def sync_source(db_path: str, source_id: int, *, window_days: Optional[int] = DE
                 fetch: Optional[Callable[[str], bytes]] = None, now: Optional[datetime] = None) -> dict:
     """Pull one source into ``calendar_events``. ``window_days=None`` takes the whole feed.
 
-    A failure is recorded in ``last_error`` (a code) and re-raised as CalendarError."""
+    A Google source reads the Calendar API (``google_calendar.fetch_occurrences``; ``fetch`` is
+    ignored). A failure is recorded in ``last_error`` (a code) and re-raised as CalendarError or
+    GoogleError."""
     now = now or _now()
     source = get_source(db_path, source_id)
     if source is None:
         raise KeyError(source_id)
-    url = keyring.get_password(KEYRING_SERVICE, _keyring_user(source["label"]))
     if window_days is None:
         start, end = datetime(1970, 1, 1, tzinfo=timezone.utc), now + timedelta(days=366)
     else:
         start, end = now - timedelta(days=window_days), now + timedelta(days=window_days)
     try:
-        if not url:
-            raise CalendarError(FETCH_FAILED)
-        occurrences = parse_occurrences((fetch or fetch_feed)(url), start, end)
-    except CalendarError as exc:
+        if source.get("kind") == GOOGLE:
+            from app.services import google_calendar  # imports this module: resolved at call time
+            occurrences = google_calendar.fetch_occurrences(source["label"], start, end)
+        else:
+            url = keyring.get_password(KEYRING_SERVICE, _keyring_user(source["label"]))
+            if not url:
+                raise CalendarError(FETCH_FAILED)
+            occurrences = parse_occurrences((fetch or fetch_feed)(url), start, end)
+    except (CalendarError, GoogleError) as exc:
         with _db(db_path) as conn:
             conn.execute("UPDATE calendar_sources SET last_error = ?, last_sync_at = ? WHERE id = ?",
                          (exc.code, _utc_iso(now), source_id))
@@ -391,7 +479,7 @@ def sync_all(db_path: str, **kw) -> dict:
             continue
         try:
             out[s["id"]] = sync_source(db_path, s["id"], **kw)
-        except CalendarError as exc:
+        except (CalendarError, GoogleError) as exc:
             out[s["id"]] = {"error": exc.code}
         except Exception as exc:  # noqa: BLE001
             logger.warning("[calendar] sync of source %s failed: %s", s["id"], type(exc).__name__)
@@ -472,7 +560,7 @@ class CalendarPoller:
                     else:
                         try:
                             sync_source(self.db_path, source_id)
-                        except (CalendarError, KeyError):
+                        except (CalendarError, GoogleError, KeyError):
                             logger.debug("calendar sync of source %s refused", source_id)
             elif settings.env_bool("CALENDAR_SYNC_ENABLED"):
                 sync_all(self.db_path)
@@ -527,7 +615,7 @@ def main(argv=None) -> int:
     else:
         try:
             out = {args.source: sync_source(args.db, args.source, **window)}
-        except CalendarError as exc:
+        except (CalendarError, GoogleError) as exc:
             out = {args.source: {"error": exc.code}}
         except KeyError:
             out = {args.source: {"error": "NOT_FOUND"}}

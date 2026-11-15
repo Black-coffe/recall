@@ -381,6 +381,56 @@ REGISTRY: tuple[Setting, ...] = (
             "Minutes before a calendar event at which its brief card is sent; valid range 1..180.",
             "Range 1..180 is the contract of the brief reader (wave4-client-calls-02); the registry itself does not validate ranges."),
 
+    # --- Google (read-only OAuth: Gmail, Calendar, Drive; google-workspace-connect) ---
+    Setting("GOOGLE_DRIVE_ENABLED", "1", "bool", "Google",
+            "Poll Drive of the Google accounts that have Drive turned on.",
+            "Off stops the Drive poller; the per-account Drive switch and ingested documents stay."),
+    Setting("GOOGLE_DRIVE_POLL_MINUTES", "30", "int", "Google",
+            "Interval (minutes) between Drive polls.",
+            "How often changed Drive files are listed and ingested."),
+    Setting("GOOGLE_DRIVE_DAYS", "30", "int", "Google",
+            "How many days back Drive files are taken by their modified time.",
+            "Older files are not ingested; raise it to reach deeper into Drive."),
+    Setting("GOOGLE_DRIVE_MAX_MB", "25", "int", "Google",
+            "Largest Drive file (MB) that is ingested as a document.",
+            "Heavier files are skipped and counted."),
+
+    # --- Watched folders (local folders tracked into the archive, watched-folders) ---
+    Setting("WATCH_ENABLED", "1", "bool", "Watched folders",
+            "Poll the watched local folders in the background.",
+            "Off stops only the periodic poll; the poller still serves \"sync now\", folders and records stay."),
+    Setting("WATCH_POLL_MINUTES", "10", "int", "Watched folders",
+            "Interval (minutes) between passes over the watched folders.",
+            "How often new, changed, moved and vanished files are noticed."),
+    Setting("WATCH_MAX_MB", "50", "int", "Watched folders",
+            "Largest file (MB) of a watched folder that is read as a document.",
+            "Heavier files are not read; they are listed as skipped with the reason."),
+    Setting("WATCH_MAX_FILES_PER_PASS", "200", "int", "Watched folders",
+            "At most this many new or changed files are read per folder per pass.",
+            "The rest wait for the next pass (or \"sync now\") and are shown as pending in the folder row."),
+    Setting("WATCH_SETTLE_SECONDS", "120", "int", "Watched folders",
+            "A new or changed file is read once its modification time is this old (or unchanged for one pass).",
+            "Keeps a file that is still being written or copied from being read half-done."),
+
+    # --- Document pictures (vision descriptions of PDF/PPTX pictures, doc-visuals) ---
+    Setting("DOC_VISION_BACKEND", "auto", "str", "Document pictures",
+            "auto (Claude when the record may go to Claude and a key is set, else local), local (never Claude), off.",
+            "off leaves document pictures undescribed; local keeps every picture on this machine (Ollama VL model "
+            "of video); the local model is never called during a recording."),
+    Setting("DOC_VISION_MODEL_CLAUDE", "claude-haiku-5-5", "str", "Document pictures",
+            "Claude vision model for document pictures.",
+            "Used only by doc_vision when the backend is auto and the record may go to Claude; video keeps "
+            "VIDEO_VISION_MODEL_CLAUDE."),
+    Setting("DOC_VISION_MIN_PX", "150", "int", "Document pictures",
+            "Pictures whose shorter side is under this many pixels are skipped.",
+            "Keeps icons, bullets and logos from being described and paid for."),
+    Setting("DOC_VISION_MAX_PER_DOC", "40", "int", "Document pictures",
+            "At most this many different pictures are described per document (the first in document order).",
+            "Caps the cost and time of one document; the rest are counted over budget and never described."),
+    Setting("DOC_VISION_REPEAT_PAGES", "3", "int", "Document pictures",
+            "A picture found on this many slides or pages or more counts as repeated and is skipped.",
+            "Keeps a logo or a slide background from being described on every page."),
+
     # --- Telegram chat threads ---
     Setting("TG_THREAD_BURST_GAP_MIN", "180", "int", "Telegram threads",
             "Pause (min) after which a conversation counts as a new burst.",
@@ -523,6 +573,9 @@ REGISTRY: tuple[Setting, ...] = (
     Setting("RERANK_DEVICE", "", "str", "RAG retrieval",
             "Device for the reranker ('cuda'/'cpu'). Empty = autodetect.",
             "Empty — reranker.py takes cuda if torch.cuda.is_available(), otherwise cpu."),
+    Setting("RERANK_MAX_LENGTH", "1024", "int", "RAG retrieval",
+            "Input length ceiling (tokens) for the cross-encoder rerank. 0 = the model's own limit.",
+            "Without a ceiling one oversized chunk pads the whole batch to 8192 tokens and fills the GPU."),
     Setting("RAG_COMMENT_WEIGHT", "0.6", "float", "RAG retrieval — comments",
             "Multiplier of the comment boost relative to kind_weight (correction 1.0 … question 0.4).",
             "A strong tie-breaker, not a muffler — so that comments alone are not returned for any question."),
@@ -576,9 +629,9 @@ REGISTRY: tuple[Setting, ...] = (
     Setting("EMBED_DEVICE", "", "str", "Embeddings",
             "Device for embeddings ('cuda'/'cpu'). Empty = autodetect.",
             "Empty — embeddings.py takes cuda if torch.cuda.is_available(), otherwise cpu."),
-    Setting("RECALL_VECTOR_WARN_THRESHOLD", "50000", "int", "Embeddings",
+    Setting("RECALL_VECTOR_WARN_THRESHOLD", "250000", "int", "Embeddings",
             "Threshold of the number of embedded chunks after which a WARNING about scale is logged (T6.6).",
-            "Brute-force numpy vector search — a signal to plan the migration to ANN (sqlite-vec) in advance."),
+            "Brute-force numpy over a resident matrix — a signal to measure vector latency (ROADMAP N18)."),
 
     # --- OCR / documents ---
     Setting("OCR_LANG", "ukr+rus+eng", "str", "OCR / documents",
