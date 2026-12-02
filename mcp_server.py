@@ -1021,6 +1021,29 @@ def _public_rows(rows, key: str = "transcription_id", text_keys: tuple = ()) -> 
         return []
 
 
+def _public_directions(rows, key: str = "category_id") -> list:
+    """`rows` without those whose direction (`key`) is private: a row with no transcript yet is
+    judged by it alone. A failed check returns no rows; an unreadable value hides its row."""
+    if not isinstance(rows, list) or not rows:
+        return rows if isinstance(rows, list) else []
+    try:
+        with get_db_connection(DB_PATH) as conn:
+            private = _privacy.private_category_ids(conn)
+    except Exception:  # noqa: BLE001 - any check failure = nothing goes out
+        logger.warning("privacy: directions not verified - hiding all", exc_info=True)
+        return []
+
+    def shown(r) -> bool:
+        if not isinstance(r, dict) or r.get(key) is None:
+            return isinstance(r, dict)
+        try:
+            return int(r[key]) not in private
+        except (TypeError, ValueError):
+            logger.warning("privacy: unreadable direction %r - row hidden", r.get(key))
+            return False
+    return [r for r in rows if shown(r)]
+
+
 def _hidden_entities(entity_ids) -> Optional[set]:
     """Entities known only from private records; None = the check failed (hide them all)."""
     try:
@@ -4664,7 +4687,8 @@ def list_audio_library(search: Optional[str] = None, page: int = 1, per_page: in
     if not isinstance(res, dict) or res.get("ok") is False:
         return res
     rows = []
-    for d in _public_rows(res.get("downloads") or []):
+    for d in _public_rows(_public_directions(res.get("downloads") or []),
+                          text_keys=("title", "description", "author")):
         row = dict(d)
         row["provenance"] = "youtube_metadata" if row.get("source_type") == "youtube" else "metadata"
         rows.append(row)
@@ -5345,6 +5369,10 @@ def get_copilot_timeline(copilot_session_id: Optional[int] = None, transcription
             return res
         timeline = res.get("timeline") if isinstance(res.get("timeline"), dict) else {}
         cs_id = (timeline.get("session") or {}).get("id")
+        # The session itself may sit under a private direction while its record does not.
+        hidden = _private_sessions([cs_id])
+        if hidden is None or (cs_id is not None and int(cs_id) in hidden):
+            return {"success": True, "found": False}
         if format == "md" and _whole(cs_id):
             return _copilot_export(cs_id, max_chars, max_tokens)
         timeline["comments"] = _timeline_comments(timeline)

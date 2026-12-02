@@ -390,7 +390,17 @@ def test_audio_item_edit_and_restore(api):
     assert m.audio_item(4, "edit")["error_code"] == "INVALID_ARGUMENT"
 
 
-def test_list_audio_library_caps_per_page_and_marks_provenance(api):
+@pytest.fixture()
+def privacy_db(tmp_path, monkeypatch):
+    """A migrated DB: the library's privacy filter reads the directions and fails closed without them."""
+    from app.db.migrations import init_database
+    path = str(tmp_path / "privacy.db")
+    init_database(path)
+    monkeypatch.setattr(m, "DB_PATH", path)
+    return path
+
+
+def test_list_audio_library_caps_per_page_and_marks_provenance(api, privacy_db):
     calls, replies = api
     replies["/api/audio/downloads"] = {"downloads": [{"id": 1, "source_type": "youtube"},
                                                      {"id": 2, "source_type": "recording"}],
@@ -402,7 +412,7 @@ def test_list_audio_library_caps_per_page_and_marks_provenance(api):
     assert "truncated" not in res
 
 
-def test_list_audio_library_drops_rows_over_the_budget(api):
+def test_list_audio_library_drops_rows_over_the_budget(api, privacy_db):
     _, replies = api
     replies["/api/audio/downloads"] = {"downloads": [{"id": i, "title": "т" * 2000} for i in range(20)],
                                        "total": 20, "page": 1, "per_page": 20, "total_pages": 1}

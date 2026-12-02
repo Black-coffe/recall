@@ -520,3 +520,56 @@ def test_list_recent_drops_private_attachment_of_a_public_email(world):
     conn.close()
     out = _dump(m.list_recent(source_type="email"))
     assert "PUBMARK.pdf" in out and "PRVMARK" not in out
+
+
+# ---------------------------------------------------------------- gaps from the 2026-12-02 security review
+
+def test_audio_library_drops_an_untranscribed_row_of_a_private_direction(world, api):
+    """A recording saved into a private direction has no transcript yet: its direction decides.
+    Rows are shaped as the route sends them (`category_id` = transcript direction or own)."""
+    api.canned["/api/audio/downloads"] = {"downloads": [
+        {"id": 1, "title": "PRVMARK own", "transcription_id": None, "category_id": PRIVATE_CAT},
+        {"id": 2, "title": f"PUBMARK {STOP_WORD}", "transcription_id": None, "category_id": PUBLIC_CAT},
+        {"id": 3, "title": "PUBMARK own", "transcription_id": None, "category_id": PUBLIC_CAT},
+        {"id": 4, "title": "PUBMARK bare", "transcription_id": None, "category_id": None},
+        {"id": 5, "title": "PUBMARK odd", "transcription_id": None, "category_id": "slug"},
+    ]}
+    out = m.list_audio_library()
+    assert [r["id"] for r in out["items"]] == [3, 4]
+
+
+def test_audio_library_hides_all_when_the_direction_check_fails(world, api, monkeypatch):
+    api.canned["/api/audio/downloads"] = {"downloads": [
+        {"id": 3, "title": "PUBMARK own", "transcription_id": None, "category_id": PUBLIC_CAT}]}
+
+    def boom(_conn):
+        raise RuntimeError("db gone")
+    monkeypatch.setattr(privacy, "private_category_ids", boom)
+    assert m.list_audio_library()["items"] == []
+
+
+def _session(world, tid, cat):
+    conn = sqlite3.connect(world["db"])
+    sid = _ins(conn, "copilot_sessions", transcription_id=tid, category_id=cat)
+    conn.commit()
+    conn.close()
+    return sid
+
+
+def test_copilot_timeline_by_public_record_hides_a_session_of_a_private_direction(world, api):
+    pub = world["ids"]["PUBMARK"]
+    sid = _session(world, pub, PRIVATE_CAT)
+    api.canned[f"/api/copilot/by-transcription/{pub}"] = {
+        "ok": True, "found": True, "timeline": {"session": {"id": sid}, "events": [{"text": "PRVMARK подія"}]}}
+    out = m.get_copilot_timeline(transcription_id=pub)
+    assert out == {"success": True, "found": False}
+    assert m.get_copilot_timeline(transcription_id=pub, format="md") == {"success": True, "found": False}
+
+
+def test_copilot_timeline_by_public_record_keeps_a_public_session(world, api):
+    pub = world["ids"]["PUBMARK"]
+    sid = _session(world, pub, PUBLIC_CAT)
+    api.canned[f"/api/copilot/by-transcription/{pub}"] = {
+        "ok": True, "found": True, "timeline": {"session": {"id": sid}, "events": [{"text": "PUBMARK подія"}]}}
+    out = m.get_copilot_timeline(transcription_id=pub)
+    assert out["found"] is True and out["copilot_session_id"] == sid
