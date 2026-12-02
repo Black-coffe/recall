@@ -1275,13 +1275,20 @@ def test_gate_real_snapshot_passes_with_local_golden_set(tmp_path, monkeypatch):
     re-ingest), so PASS here is a signal "check by hand if it turns red",
     not an iron contract of the code. The snapshot is written to tmp_path, NOT to
     evals/snapshots/ of the real repo; otherwise every run leaves a 315 MB
-    artifact in the working tree (finding 14)."""
+    artifact in the working tree (finding 14).
+
+    The pytest run never opens the live archive (test-db-isolation-1128), so the archive is opt-in:
+    RECALL_EVAL_DB names a copy of it. On the live archive itself use the eval gate command from
+    CLAUDE.md instead."""
     golden_path = _PROJECT_ROOT / "evals" / "golden_set.local.json"
-    db_path = _PROJECT_ROOT / "whisper_history.db"
     if not golden_path.exists():
         pytest.skip(f"no {golden_path}: the local golden-set is not labeled")
+    db_env = os.environ.get("RECALL_EVAL_DB", "")
+    if not db_env:
+        pytest.skip("RECALL_EVAL_DB is not set: the test run does not open the live archive")
+    db_path = Path(db_env)
     if not db_path.exists():
-        pytest.skip(f"no {db_path}: there is no local archive")
+        pytest.skip(f"no {db_path}: there is no archive copy")
     from app.services import embeddings
     if not embeddings.is_available():
         pytest.skip(f"e5 unavailable: {embeddings.unavailability_reason()}")

@@ -22,7 +22,7 @@ import json
 import logging
 from typing import Any, Callable, Optional
 
-from app.services import pricing, text_polishing
+from app.services import pricing, privacy, text_polishing
 from app.services import models as _models
 from app.services.claude_retry import call_with_retry
 from app.services.copilot.config import INSIGHT_KINDS as _KINDS
@@ -119,9 +119,28 @@ class Escalator:
     """Escalation client to Claude. ``client_factory`` is injected → offline test."""
 
     def __init__(self, *, client_factory: Callable[[], Any] = text_polishing._get_client,
-                 timeout: float = 60.0):
+                 timeout: float = 60.0, db_path: Optional[str] = None):
         self._client_factory = client_factory
         self._timeout = timeout
+        self._db_path = db_path
+
+    def _public(self, chunks: list[dict]) -> list[dict]:
+        """Archive chunks that may go to Claude (privacy-whole-1128): a chunk of a stored record in a
+        private direction or with a stop word is dropped. No database or a failed check: nothing
+        goes (the call is skipped)."""
+        if not chunks:
+            return []
+        if not self._db_path:
+            logger.info("[copilot] escalation skipped: no database to check privacy against")
+            return []
+        try:
+            kept, hidden = privacy.cloud_chunks(self._db_path, chunks)
+        except privacy.PrivacyError:
+            logger.warning("[copilot] escalation skipped: privacy not verified")
+            return []
+        if hidden:
+            logger.info("[copilot] %s private archive chunk(s) kept away from Claude", hidden)
+        return kept
 
     def _request(self, *, model: str, system: str, tool: dict, user: str,
                  max_tokens: int) -> Optional[dict]:
@@ -215,7 +234,9 @@ class Escalator:
         ``on_vote(result)`` is called AFTER each vote (to account tokens/$
         immediately), ``can_continue()`` is checked BEFORE each next vote —
         returning False → we stop spending (budget exhausted mid multi-vote,
-        Step 9 fix). The first vote always runs (the input is already gated by the caller)."""
+        Step 9 fix). The first vote always runs (the input is already gated by the caller).
+        Private archive chunks are dropped first; nothing left → None, no call."""
+        evidence_chunks = self._public(evidence_chunks)
         if not evidence_chunks:
             return None
         votes = max(1, int(votes or 1))
@@ -237,7 +258,9 @@ class Escalator:
 
     def sweep(self, *, window: str, chunks: list[dict], profile: str = "",
               model: str = DEFAULT_MODEL) -> Optional[dict]:
-        """Sonnet safety pass over the window+chunks. Returns {"insights", accounting} or None."""
+        """Sonnet safety pass over the window+chunks. Returns {"insights", accounting} or None.
+        Private archive chunks are dropped first; nothing left → None, no call."""
+        chunks = self._public(chunks)
         if not chunks:
             return None
         valid = {int(c["chunk_id"]) for c in chunks if c.get("chunk_id") is not None}

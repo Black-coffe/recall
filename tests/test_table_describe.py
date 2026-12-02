@@ -47,7 +47,7 @@ def test_describe_tabular_masks_secrets_before_claude(monkeypatch):
     monkeypatch.setattr(document_ingest.text_polishing, "is_available", lambda: True)
     monkeypatch.setattr(document_ingest.text_polishing, "describe_sheets", fake_describe)
 
-    assert document_ingest.describe_tabular(parsed) == 3
+    assert document_ingest.describe_tabular(parsed, db_path="unused.db") == 3
     blob = "\n".join(f"{s['name']}\n{s['preview']}" for s in sent)
     assert "Hunter2SuperSecret" not in blob, "password reached Claude"
     assert key not in blob, "API key reached Claude"

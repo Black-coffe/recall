@@ -209,6 +209,27 @@
         window.Recall.state.tags = null;
         return UI.loadTags();
     };
+
+    // The archive changed (shell's /api/data-version watch): refetch the loaded dictionaries
+    // and swap them in only on success, so a synchronous UI.catChip never sees an empty cache.
+    // A dictionary not loaded yet is left alone: its first load is fresh anyway.
+    UI.refreshCaches = async function () {
+        const R = window.Recall, S = R.state;
+        const byId = (list) => { const map = {}; list.forEach((x) => { map[x.id] = x; }); return map; };
+        const jobs = [];
+        if (S.categories) jobs.push(R.api.categories().then((data) => {
+            const list = data.categories || data || [];
+            S.categories = { list, map: byId(list) };
+        }));
+        if (S.tags) jobs.push(R.api.getTags().then((data) => {
+            const list = data.tags || data || [];
+            S.tags = { list, map: byId(list) };
+        }));
+        const results = await Promise.allSettled(jobs);
+        results.forEach((r) => {
+            if (r.status === 'rejected') console.warn('[ui] cache refresh failed:', r.reason && r.reason.message);
+        });
+    };
     // Guard for a color from the DB (minor 12 r1; 23 closed it on write, 28 merged into one
     // helper — before that tagOptions had its own regex literal that
     // let through a 5- and 7-digit hex, which the server (`memory.py` _COLOR_RE)

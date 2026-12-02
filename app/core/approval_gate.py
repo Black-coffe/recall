@@ -5,8 +5,8 @@ the native dialog (``app/services/approvals.py``). Order of checks (plan C4):
 
 1. the D ceiling for the actor class (``ui`` / ``unknown``) -> 429 ``RATE_CEILING``;
 2. a non-``ui`` request during a recording (probe failure counts as recording) -> 409
-   ``RECORDING_ACTIVE``, no dialog; ``RECORDING_ALLOWED_ACTIONS`` (``recording_stop``,
-   ``recording_cancel_own``) are the only exemption: they go on to the dialog mid-call;
+   ``RECORDING_ACTIVE``, no dialog; ``RECORDING_ALLOWED_ACTIONS`` (stop, cancel, pause and narrow
+   of a recording) are the only exemption: they go on to the dialog mid-call;
 3. the summary from the DB: ``None`` (the path id names no object) -> no dialog, the view
    answers its own 404; a precondition the view would refuse (``Precondition``: a direction
    with projects, the self speaker) -> no dialog and the view never runs: the gate answers with
@@ -18,7 +18,9 @@ the native dialog (``app/services/approvals.py``). Order of checks (plan C4):
 
 A *conditional* D route (``_CONDITIONAL_D_ROUTES``) is gated only for a non-``ui`` caller and
 only when its predicate holds (re-transcribe that would drop a version, ask 9; a Claude
-description of video frames, ask 8; every stop and discard of a recording, mcp-recording-live);
+description of video frames, ask 8; every stop and discard of a recording, mcp-recording-live; a narrowing of what Recall collects:
+stop listening to a chat, pause or narrow a recording, the copilot, a mail folder or Drive off,
+agent-intake-dialog-1128);
 a predicate error gates the request (fail closed). Otherwise it is an ordinary call: no dialog,
 no slot. A recording's dialog is built from its manifest and the live snapshot, never the
 request: the agent's ``name`` reaches the dialog only as the quoted ``X-Recall-Note``.
@@ -60,10 +62,16 @@ D_ACTIONS = ("transcript_delete", "transcript_bulk_delete", "taxonomy_delete", "
              # mcp-recording-live
              "recording_stop", "recording_cancel_own",
              # watched-folders-04
-             "watched_folder_add", "watched_folder_remove")
+             "watched_folder_add", "watched_folder_remove",
+             # agent-intake-dialog-1128: a non-ui caller narrowing what Recall collects
+             "telegram_disable_chat", "recording_pause", "recording_narrow", "copilot_disable",
+             "mail_label_disable", "drive_disable")
 # mcp-recording-live: the only D actions a non-``ui`` caller may run during a recording (still
 # through the dialog, the ceilings, the one-at-a-time rule and the audit).
-RECORDING_ALLOWED_ACTIONS = frozenset({"recording_stop", "recording_cancel_own"})
+# agent-intake-dialog-1128: pausing and narrowing a recording act on the live call itself, so they
+# reach the dialog mid-call too; every other narrowing waits until no call is recorded.
+RECORDING_ALLOWED_ACTIONS = frozenset({"recording_stop", "recording_cancel_own",
+                                       "recording_pause", "recording_narrow"})
 
 # Flask endpoint name -> action. A new destructive route must join this table by hand;
 # tests/test_endpoints_smoke.py fails on a DELETE rule or a delete/merge/purge/backfill
@@ -137,6 +145,85 @@ def _always(view_args: dict) -> bool:
     return True
 
 
+# agent-intake-dialog-1128: intake-narrowing predicates. A flag is "on" only when it plainly says
+# so; anything else that is present ("false", 0, null, a typo) counts as turning it off.
+_ON_WORDS = ("1", "true", "on", "yes")
+
+
+def _plainly_on(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in _ON_WORDS
+    return False
+
+
+def _body_object(what: str) -> dict:
+    """The JSON body as an object; absent -> ``{}``; any other shape raises (gated)."""
+    body = request.get_json(silent=True)
+    if body is None:
+        return {}
+    if not isinstance(body, dict):
+        raise ValueError(f"{what} body is not an object")
+    return body
+
+
+def _turns_off(field: str):
+    def predicate(view_args: dict) -> bool:
+        body = _body_object(field)
+        return field in body and not _plainly_on(body[field])
+    predicate.__name__ = f"_turns_off_{field}"
+    return predicate
+
+
+def _chat_upsert_disables(view_args: dict) -> bool:
+    """``POST /api/telegram/chats`` that turns a chat Recall listens to off. A chat that is already
+    off or unknown is not narrowed (the view answers its own refusal for an unknown one)."""
+    body = _body_object("chat upsert")
+    if "enabled" not in body or _plainly_on(body["enabled"]):
+        return False
+    chat_id = int(body.get("chat_id"))
+    with get_db_connection(current_app.config["DATABASE"]) as conn:
+        row = conn.execute("SELECT enabled FROM tg_monitored_chats WHERE chat_id = ?", (chat_id,)).fetchone()
+    return row is not None and bool(row["enabled"])
+
+
+def system_source_narrows(current: dict, new_mode: str, new_apps) -> bool:
+    """Whether the new system source captures less than ``current`` (``SessionStore.stream_source``).
+    ``all`` never narrows; an unknown current mode narrows (fail closed)."""
+    cur_mode = (current or {}).get("mode") or "all"
+    cur_apps = {str(a).strip().lower() for a in (current or {}).get("apps") or []}
+    new = {str(a).strip().lower() for a in new_apps or []}
+    if new_mode == "all":
+        return False
+    if cur_mode == "all":
+        return True
+    if cur_mode == "include":
+        if new_mode == "include":
+            return not cur_apps <= new
+        return bool(cur_apps & new)  # exclude X loses X when X was recorded
+    if cur_mode == "exclude":
+        return not (new_mode == "exclude" and new == cur_apps)
+    return True
+
+
+def _retarget_narrows(view_args: dict) -> bool:
+    """A retarget to fewer applications than the stream records now. A spec the view refuses is
+    not a narrowing (the view answers its own 400); an unreadable session raises (gated)."""
+    from app import state
+    from app.services.recording.audio_source import SystemSpec, UnsupportedSourceSpecError
+    from app.services.recording.session_store import STREAM_SYSTEM, SessionStore
+    body = _body_object("retarget")
+    try:
+        spec = SystemSpec.from_dict({"mode": body.get("mode"), "apps": body.get("apps")})
+    except UnsupportedSourceSpecError:
+        return False
+    manifest = state.recording_service.store.read(view_args["session_id"])
+    return system_source_narrows(SessionStore.stream_source(manifest, STREAM_SYSTEM), spec.mode, spec.apps)
+
+
 # Flask endpoint name -> (action, predicate over the view args). Gated for non-``ui`` callers
 # when the predicate is true; the view reads ``g.evict_allowed`` / ``g.approved_action``.
 _CONDITIONAL_D_ROUTES: dict[str, tuple] = {
@@ -146,6 +233,14 @@ _CONDITIONAL_D_ROUTES: dict[str, tuple] = {
     # mcp-recording-live: the owner's own Stop/Discard (``ui``) stay undialogued
     "recording.stop_recording": ("recording_stop", _always),
     "recording.discard_recording": ("recording_cancel_own", _always),
+    # agent-intake-dialog-1128: narrowing intake; resume and widening stay plain writes
+    "telegram.tg_disable_chat": ("telegram_disable_chat", _always),
+    "telegram.tg_chats_upsert": ("telegram_disable_chat", _chat_upsert_disables),
+    "recording.pause_recording": ("recording_pause", _always),
+    "recording.set_system_source": ("recording_narrow", _retarget_narrows),
+    "settings_api.toggle_copilot": ("copilot_disable", _turns_off("enabled")),
+    "mail.mail_label_patch": ("mail_label_disable", _turns_off("enabled")),
+    "settings_api.update_google": ("drive_disable", _turns_off("drive_enabled")),
 }
 
 _D_EXEMPT: dict[str, str] = {

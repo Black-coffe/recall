@@ -96,7 +96,7 @@ def test_router_has_route():
 
 
 def test_sw_version():
-    assert "const VERSION = 'recall-v103';" in SW.read_text(encoding="utf-8")
+    assert "const VERSION = 'recall-v105';" in SW.read_text(encoding="utf-8")
 
 
 def test_dictionary_both_languages():

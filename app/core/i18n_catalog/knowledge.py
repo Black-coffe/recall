@@ -236,6 +236,10 @@ MESSAGES: dict = {
         "uk": "Назва напряму довша за {max} символів",
         "en": "Direction name is longer than {max} characters",
     },
+    "knowledge.memory.err.privacy_unverified": {
+        "uk": "Приватність не перевірено: у Claude нічого не надіслано",
+        "en": "Privacy could not be verified: nothing was sent to Claude",
+    },
     "knowledge.memory.err.private_category_change": {
         "uk": "Запис не можна вивести з приватного напряму: це робить лише власник в інтерфейсі",
         "en": "A record cannot be moved out of a private direction: only the owner does that in the UI",

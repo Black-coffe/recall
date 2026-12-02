@@ -355,6 +355,88 @@ def test_resettle_leaves_fresh_burst_alone(db, monkeypatch):
     assert _rows(db, "SELECT tg_thread_src FROM transcriptions")[0]["tg_thread_src"] == "pending"
 
 
+def _pending_bursts(db, starts):
+    """One provisional two-message burst per start minute, in two chats."""
+    n = 0
+    for i, start in enumerate(starts):
+        for k in (0, 5):
+            n += 1
+            tid = _msg(db, chat_id=-100 - (i % 2), msg_id=n, date=_at(start + k),
+                       text=f"текст {n}")
+            tg_threads.assign_incoming(db, tid)
+
+
+def test_resettle_limit_settles_only_the_oldest_bursts(db, monkeypatch):
+    """limit counts bursts, oldest first across chats: the backlog goes in batches."""
+    _fake_llm(monkeypatch, {"threads": [{"msgs": [1, 2], "label": "Тема"}]})
+    gap = tg_threads.BURST_GAP_MIN + 60
+    _pending_bursts(db, [0, gap, 2 * gap, 3 * gap])
+    res = tg_threads.resettle_pending(db, now=datetime(2026, 6, 5), limit=2)
+    assert res["resettled"] == 4
+    rows = _rows(db, "SELECT tg_date, tg_thread_src FROM transcriptions ORDER BY tg_date")
+    assert [r["tg_thread_src"] for r in rows] == ["llm"] * 4 + ["pending"] * 4
+    res = tg_threads.resettle_pending(db, now=datetime(2026, 6, 5), limit=2)
+    assert res["resettled"] == 4
+    assert {r["tg_thread_src"] for r in _rows(db, "SELECT tg_thread_src FROM transcriptions")} == {"llm"}
+
+
+def test_resettle_stops_before_the_next_burst(db, monkeypatch):
+    _fake_llm(monkeypatch, {"threads": [{"msgs": [1, 2], "label": "Тема"}]})
+    gap = tg_threads.BURST_GAP_MIN + 60
+    _pending_bursts(db, [0, gap, 2 * gap])
+    answers = iter([False, True])
+    res = tg_threads.resettle_pending(db, now=datetime(2026, 6, 5),
+                                      should_stop=lambda: next(answers))
+    assert res["resettled"] == 2
+    srcs = [r["tg_thread_src"] for r in
+            _rows(db, "SELECT tg_thread_src FROM transcriptions ORDER BY tg_date")]
+    assert srcs == ["llm", "llm", "pending", "pending", "pending", "pending"]
+
+
+def test_resettle_passes_keep_alive_to_the_model(db, monkeypatch):
+    from app.services import local_llm
+    seen = []
+
+    def fake(*a, **k):
+        seen.append(k.get("keep_alive"))
+        return {"data": {"threads": [{"msgs": [1, 2], "label": "Тема"}]}}
+
+    monkeypatch.setattr(local_llm, "generate_json", fake)
+    _pending_bursts(db, [0])
+    tg_threads.resettle_pending(db, now=datetime(2026, 6, 5), keep_alive="0")
+    assert seen == ["0"]
+
+
+def test_resettle_holds_no_write_lock_while_the_model_answers(db, monkeypatch):
+    """No model call sits between a write and its commit (review round 1): another writer
+    gets in while the local model answers, for every batch of a multi-batch burst."""
+    from app.services import local_llm
+    monkeypatch.setattr(tg_threads, "MAX_BATCH_MSGS", 2)
+    for i in range(4):
+        tg_threads.assign_incoming(db, _msg(db, chat_id=-200, msg_id=i + 1,
+                                            date=_at(i * 5), text=f"текст {i}"))
+    _pending_bursts(db, [tg_threads.BURST_GAP_MIN + 60])
+    written = []
+
+    def fake(*a, **k):
+        other = sqlite3.connect(db, timeout=0.2)
+        try:
+            other.execute("INSERT INTO tg_threads (chat_id, label, status) "
+                          "VALUES (-999, 'probe', 'closed')")
+            other.commit()
+        finally:
+            other.close()
+        written.append(True)
+        return {"data": {"threads": [{"msgs": [1, 2], "label": "Тема"}]}}
+
+    monkeypatch.setattr(local_llm, "generate_json", fake)
+    res = tg_threads.resettle_pending(db, now=datetime(2026, 6, 5))
+    assert res["resettled"] == 6
+    assert len(written) == 3                   # two batches of the first burst + the second
+    srcs = {r["tg_thread_src"] for r in _rows(db, "SELECT tg_thread_src FROM transcriptions")}
+    assert srcs == {"llm"}
+
+
 def test_resettle_does_not_touch_model_decisions(db, monkeypatch):
     _fake_llm(monkeypatch, {"threads": [{"msgs": [1, 2], "label": "Тема"}]})
     _msg(db, msg_id=1, date=_at(0))

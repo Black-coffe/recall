@@ -84,6 +84,10 @@ MESSAGES: dict = {
         "uk": "Помилка отримання статистики системи",
         "en": "Failed to get system statistics",
     },
+    "core.system.data_version_failed": {
+        "uk": "Не вдалося перевірити, чи змінилися дані",
+        "en": "Could not check whether the data changed",
+    },
     "core.home.bad_date": {
         "uk": "Невірна дата: очікується РРРР-ММ-ДД",
         "en": "Invalid date: expected YYYY-MM-DD",

@@ -17,7 +17,7 @@ from app import state
 from app.core import settings
 from app.core.i18n import tr
 from app.db.connection import get_db_connection
-from app.services import doc_pictures, doc_vision, document_parser, text_polishing
+from app.services import doc_pictures, doc_vision, document_parser, privacy, text_polishing
 
 logger = logging.getLogger(__name__)
 
@@ -81,15 +81,28 @@ def _mask_preview(md: str) -> str:
     return mail_parse.mask("\n".join(lines))
 
 
-def describe_tabular(parsed: dict) -> int:
+def describe_tabular(parsed: dict, *, db_path: str, category_id=None, chat_id=None,
+                     tid=None) -> int:
     """Phase 16C: for xlsx/csv mix an NL description of each sheet (Claude) into the text
     of the block - so the table becomes semantically findable. Mutates parsed (blocks + text).
     Optional: without ANTHROPIC_API_KEY or on error - only the tables remain.
+    privacy-whole-1128: nothing is sent when the record ``tid`` is private, the document goes to a
+    private direction ``category_id`` or comes from a chat ``chat_id`` filed under one, or its text
+    has a stop word; a failed check sends nothing either.
     Returns the number of sheets for which a description was generated."""
     blocks = parsed.get("blocks")
     if not blocks or parsed.get("doc_type") not in ("xlsx", "csv"):
         return 0
     if not text_polishing.is_available():
+        return 0
+    try:
+        texts = [parsed.get("text")] + [b.get("text") for b in blocks] + [b.get("section") for b in blocks]
+        if privacy.cloud_blocked(db_path, tid=tid, category_id=category_id, chat_id=chat_id,
+                                 texts=texts):
+            logger.info("describe_sheets skipped: the document is private")
+            return 0
+    except privacy.PrivacyError:
+        logger.warning("describe_sheets skipped: privacy not verified")
         return 0
     from app.services import mail_parse
     try:
@@ -137,19 +150,40 @@ def _picture_label(pic, ext: str, text_filter: Optional[Callable[[str], str]] = 
     return f"{'слайд' if ext == '.pptx' else 'сторінка'} {pic.page}"
 
 
+def _pictures_claude_ok(parsed: dict, *, db_path: str, tid, category_id, chat_id) -> bool:
+    """May a document's pictures (with its title and nearby text) go to Claude? No when the record
+    ``tid`` is private, ``category_id`` is a private direction, the chat ``chat_id`` is filed under
+    one, the text has a stop word, or the check fails (privacy-whole-1128)."""
+    texts = [parsed.get("text")] + [b.get("text") for b in (parsed.get("blocks") or [])]
+    try:
+        if privacy.cloud_blocked(db_path, tid=tid, category_id=category_id, chat_id=chat_id,
+                                 texts=texts):
+            logger.info("doc pictures stay local: the document is private")
+            return False
+    except privacy.PrivacyError:
+        logger.warning("doc pictures stay local: privacy not verified")
+        return False
+    return True
+
+
 def describe_visuals(parsed: dict, path: str, *, db_path: str, allow_claude: bool,
                      text_filter: Optional[Callable[[str], str]] = None,
-                     recording_probe: Optional[Callable[[], bool]] = None) -> dict:
+                     recording_probe: Optional[Callable[[], bool]] = None,
+                     tid=None, category_id=None, chat_id=None) -> dict:
     """Describe the pictures of a PDF/PPTX and append each description to its page's block.
 
     Mutates ``parsed`` (blocks + text; the content hash is left as it was, so the same file
     hashes the same whether its pictures were described or left pending). Claude only when
-    ``allow_claude``; ``text_filter`` is handed to ``doc_vision``. Never raises.
+    ``allow_claude`` and the document is not private (``tid`` / ``category_id`` / ``chat_id`` as in
+    ``describe_tabular``); ``text_filter`` is handed to ``doc_vision``. Never raises.
     Returns the merged stats of ``doc_pictures.extract`` and ``doc_vision.describe``."""
     stats: dict = {}
     ext = os.path.splitext(str(path))[1].lower()
     if ext not in _VISUAL_EXTS:
         return stats
+    if allow_claude:
+        allow_claude = _pictures_claude_ok(parsed, db_path=db_path, tid=tid,
+                                           category_id=category_id, chat_id=chat_id)
     try:
         found = doc_pictures.extract(
             path, min_px=settings.env_int("DOC_VISION_MIN_PX"),
@@ -326,10 +360,10 @@ def ingest_file(db_path: str, path: str, *, original_name: str, category_id=None
             return {"status": "duplicate", "transcription_id": dup["id"]}
         stored = store(path) if store is not None else path
         if describe_tables:
-            describe_tabular(parsed)
+            describe_tabular(parsed, db_path=db_path, category_id=category_id)
         describe_visuals(parsed, path, db_path=db_path,
                          allow_claude=visual_claude if visual_claude is not None else enrich,
-                         text_filter=text_filter)
+                         text_filter=text_filter, category_id=category_id)
         tid = persist_document(
             db_path, source_name=original_name, filepath=stored, parsed=parsed,
             category_id=category_id, parse_time=0.0,
@@ -418,14 +452,14 @@ def update_in_place(db_path: str, tid: int, path: str, *, filename: Optional[str
         if visual:
             describe_visuals(parsed, path, db_path=db_path,
                              allow_claude=visual_claude if visual_claude is not None else enrich,
-                             text_filter=text_filter, recording_probe=recording_probe)
+                             text_filter=text_filter, recording_probe=recording_probe, tid=tid)
         same = (parsed["text"] == row["transcript_text"]
                 or (not visual and parsed.get("content_hash")
                     and parsed.get("content_hash") == row["content_hash"]))
         if same and not force:
             return {**out, "status": "unchanged"}
         if enrich and describe_tables:
-            describe_tabular(parsed)
+            describe_tabular(parsed, db_path=db_path, tid=tid)
         with get_db_connection(db_path) as conn:
             # embedded_at is cleared: the old chunks describe the old text
             conn.execute(

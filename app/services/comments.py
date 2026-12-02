@@ -53,6 +53,7 @@ import numpy as np
 from app.core.i18n import tr
 from app.db.connection import get_db_connection
 from app.services import embeddings, record_meta, task_proposals
+from app.services.comment_filters import live_target_clause
 
 
 logger = logging.getLogger(__name__)
@@ -430,7 +431,8 @@ def list_for(db_path: str, target_type: str, target_id,
     `anchor_time` when present: during a call comments read naturally
     in the order of the conversation, not by the moment Enter was pressed."""
     where, params = _target_clause(target_type, target_id)
-    sql = f"SELECT {_ROW_FIELDS} FROM comments WHERE 1=1{where}"
+    sql = (f"SELECT {_ROW_FIELDS} FROM comments "
+           f"WHERE {live_target_clause('comments')}{where}")
     if not include_deleted:
         sql += " AND deleted_at IS NULL"
     sql += " ORDER BY pinned DESC, COALESCE(anchor_time, 1e18), created_at ASC"
@@ -484,7 +486,7 @@ def counts_for(db_path: str, target_type: str,
 
 
 def _feed_where(kind, target_type, since, search) -> tuple[str, list]:
-    sql = " WHERE c.deleted_at IS NULL"
+    sql = f" WHERE c.deleted_at IS NULL AND {live_target_clause('c')}"
     params: list = []
     if kind:
         sql += " AND c.kind = ?"; params.append(kind)
@@ -984,6 +986,15 @@ def analyze(db_path: str, comment_id: int, model: Optional[str] = None,
     if tid is None:
         return {"status": "no_anchor", "comment_id": comment_id,
                 "reason": tr("svc_pipes.comments.reason.no_transcript", target_type=c['target_type'], target_id=c['target_id'])}
+
+    # privacy-whole-1128: a comment on a private record, or one with a stop word, stays local
+    from app.services import privacy
+    try:
+        blocked = privacy.cloud_blocked(db_path, tid=tid, texts=(c["body"],))
+    except privacy.PrivacyError:
+        return {"status": "skipped", "comment_id": comment_id, "reason": "privacy_unverified"}
+    if blocked:
+        return {"status": "skipped", "comment_id": comment_id, "reason": "private"}
 
     try:
         parsed = text_polishing.extract_comment_items(

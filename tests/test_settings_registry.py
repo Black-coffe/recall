@@ -22,6 +22,7 @@ config.py does the same; an existing risk, not a new one.
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -424,3 +425,15 @@ class TestDocVisionSettings:
         assert "# --- Document pictures ---" in lines
         for name, (_, default) in self.EXPECTED.items():
             assert f"# {name}={default}" in lines, name
+
+
+class TestRecorderOffInTests:
+    """recording-recovery-live-guard-02: a test importing app.py must never build the recorder
+    nor run boot recovery on the live recordings/sessions/ (12:16 on 2026-11-17 it finalized
+    the owner's live call)."""
+
+    def test_recorder_is_off_inside_tests(self):
+        import config as config_module
+
+        assert os.environ.get("RECORDING_ENABLED") == "0", "RECORDER_FORCED_OFF missing"
+        assert config_module.Config._detect_recording_enabled() is False

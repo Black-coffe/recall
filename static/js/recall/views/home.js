@@ -5,6 +5,7 @@
     const T = (k, v) => R.t(k, v);
     const FILTER_KEY = 'recall-home-filters';
     let offDoc = null;
+    let curCtx = null, todayRefresh = null, recentKey = null;
 
     function loadFilters() {
         try {
@@ -53,8 +54,16 @@
         ctx.mount.querySelector('#rcHomeAskGo').addEventListener('click', fire);
         ask.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); fire(); } });
 
+        curCtx = ctx; recentKey = null;
         initToday(ctx);
         renderRecent(ctx);
+    }
+
+    // The archive changed (shell data watch): reload both blocks in place, without skeletons.
+    async function refresh() {
+        const ctx = curCtx;
+        if (!ctx || !ctx.isCurrent()) return;
+        await Promise.all([todayRefresh ? todayRefresh() : null, renderRecent(ctx, true)]);
     }
 
     // — «Сьогодні» card —
@@ -98,18 +107,20 @@
             box.querySelector('.rc-today__date').textContent = t.date;
         };
 
-        async function load(date) {
+        async function load(date, quiet) {
             const seq = ++st.seq;
             if (date) paintTitle(date);
-            body.innerHTML = UI.skeletonList(3);
+            if (!quiet) body.innerHTML = UI.skeletonList(3);
             try {
                 const data = await R.api.homeDay(date || undefined);
                 if (!ctx.isCurrent() || seq !== st.seq) return;
+                if (quiet && st.data && JSON.stringify(data) === JSON.stringify(st.data)) return;
                 st.date = data.date; st.data = data;
                 paintTitle(data.date);
                 paintBody();
             } catch (err) {
                 if (!ctx.isCurrent() || seq !== st.seq) return;
+                if (quiet && st.data) { console.warn('[home] day refresh failed:', err && err.message); return; }
                 if (date) st.date = date;
                 body.innerHTML = UI.error((err && err.message) || T('core.home.loadFail'), { retry: true });
                 UI.bindErrorRetry(body, () => load(st.date));
@@ -147,6 +158,7 @@
         offDoc = () => { document.removeEventListener('click', onDoc); offDoc = null; };
 
         paintFilters();
+        todayRefresh = () => (st.date ? load(st.date, true) : null);
         load(null);
     }
 
@@ -223,14 +235,19 @@
         return `<h3 class="rc-today__h rc-today__h--sub">${T('core.home.mail')}</h3>${inner}${hiddenLine(m.hidden || 0)}`;
     }
 
-    async function renderRecent(ctx) {
+    async function renderRecent(ctx, quiet) {
         const box = ctx.mount.querySelector('#rcHomeRecent');
-        box.innerHTML = UI.skeletonList(5);
+        if (!box) return;
+        if (!quiet) box.innerHTML = UI.skeletonList(5);
         try {
             await UI.loadCategories();   // warm cache — UI.catChip(id) reads Recall.state.categories itself (C9)
             const data = await R.api.history({ per_page: 6 });
             if (!ctx.isCurrent()) return;
             const rows = data.transcriptions || [];
+            // A quiet refresh repaints only when the rows or the category names behind them moved.
+            const key = JSON.stringify([rows, rows.map(t => UI.catChip(t.category_id))]);
+            if (quiet && key === recentKey) return;
+            recentKey = key;
             if (!rows.length) {
                 // T5.5: empty archive is a dead end without a direct way forward.
                 const actions = [
@@ -253,10 +270,15 @@
             box.querySelectorAll('.rc-rec').forEach(el => el.addEventListener('click', () => R.router.navigate(el.dataset.href)));
         } catch (err) {
             if (!ctx.isCurrent()) return;
+            if (quiet && recentKey !== null) { console.warn('[home] recent refresh failed:', err && err.message); return; }
             box.innerHTML = UI.error(err.message, { retry: true });
             UI.bindErrorRetry(box, () => renderRecent(ctx));
         }
     }
 
-    R.views.home = { render, destroy() { if (offDoc) offDoc(); } };
+    R.views.home = {
+        render,
+        refresh,
+        destroy() { if (offDoc) offDoc(); curCtx = null; todayRefresh = null; recentKey = null; },
+    };
 })();

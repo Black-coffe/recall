@@ -28,9 +28,11 @@ allowed-tools: mcp__recall__recording_devices mcp__recall__get_active_recording 
 5. Report `session_id`, `expires_at` and the sources back in one line.
 
 ## Steer
-- `recording(action="pause"|"resume", session_id=…)`.
+- `recording(action="pause"|"resume", session_id=…)`. Pause raises a Windows dialog the user
+  confirms; resume does not.
 - `recording(action="retarget", session_id=…, system_mode=…, system_apps=[…])` changes which apps
-  are recorded.
+  are recorded. A retarget that records fewer apps than now raises the same dialog; a wider one
+  does not. `APPROVAL_DENIED` means the user said no: do not retry on your own.
 - Only recordings this agent started can be paused, resumed or retargeted. The user's own
   recording answers `OWNER_SESSION`: leave it alone.
 - Watch it live: `wait_for(channel="recording:<session_id>")`, passing `next` back verbatim.

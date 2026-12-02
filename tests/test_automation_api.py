@@ -9,7 +9,7 @@ from flask import Flask
 
 from app import state
 from app.blueprints import automation as auto
-from app.services import tg_bot
+from app.services import passes, tg_bot
 from app.services.job_queue import JobQueue
 from app.services.pipes import Cron, Pipe
 
@@ -39,6 +39,10 @@ def _create_db(path):
         id INTEGER PRIMARY KEY AUTOINCREMENT, pipe TEXT NOT NULL, trigger TEXT NOT NULL,
         scheduled_for TEXT, started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL,
         rendered_by TEXT, cost_usd REAL DEFAULT 0, error TEXT, chars INTEGER DEFAULT 0)""")
+    conn.execute("""CREATE TABLE pass_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, pass TEXT NOT NULL, started_at TEXT NOT NULL,
+        finished_at TEXT, status TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, "left" INTEGER,
+        cost_usd REAL, error TEXT)""")
     conn.execute("CREATE TABLE tg_monitored_chats (chat_id INTEGER PRIMARY KEY, enabled INTEGER)")
     conn.execute("INSERT INTO tg_monitored_chats VALUES (1, 1), (2, 0)")
     conn.commit()
@@ -70,6 +74,7 @@ def env(tmp_path, monkeypatch):
     app.register_blueprint(auto.automation_bp)
     app.extensions.pop("call_watcher", None)
     app.extensions.pop("pipe_scheduler", None)
+    app.extensions.pop("pass_scheduler", None)
     client = app.test_client()
     client.app = app
     client.db = db
@@ -89,7 +94,7 @@ def _status(client, query=""):
 def test_status_returns_all_sections_by_default(env):
     code, body = _status(env)
     assert code == 200
-    assert set(body["sections"]) == {"calls", "pipes", "pollers", "telegram"}
+    assert set(body["sections"]) == {"calls", "pipes", "pollers", "telegram", "passes"}
 
 
 def test_status_returns_only_requested_sections(env):
@@ -153,6 +158,121 @@ def test_telegram_section_counts_and_offline_listener(env):
     _, body = _status(env, "?sections=telegram")
     assert body["sections"]["telegram"] == {"listener_online": False, "monitored": 2, "enabled": 1,
                                             "bot_configured": True}
+
+
+# --- passes: the pulse of the scheduled Telegram passes --------------------------------
+
+@pytest.fixture
+def pulse(env, monkeypatch):
+    """Fake passes with a settable `left`, a settable extraction budget and no call active."""
+    left = {"resettle": 0, "triage": 0, "extract": 0}
+    budget = {"budget_usd": 2.0, "spent_usd": 0.0, "exhausted": False, "waiting_budget": 0}
+    busy = {"on": False}
+
+    def _noop(db_path, *, limit, should_stop):
+        return {"done": 0}
+
+    monkeypatch.setattr(passes, "default_passes", lambda: [
+        passes.Pass(n, _noop, left=lambda db, _n=n: left[_n]) for n in ("resettle", "triage", "extract")])
+    monkeypatch.setattr(passes, "extract_budget", lambda db: dict(budget))
+    monkeypatch.setattr(passes, "is_busy", lambda: busy["on"])
+    monkeypatch.setenv("PASSES_TICK_MINUTES", "15")
+    env.left, env.budget, env.busy = left, budget, busy
+    return env
+
+
+def _pass_run(db, name, *, status, started, done=0, left=None, error=None):
+    conn = sqlite3.connect(db)
+    stamp = started.isoformat(timespec="seconds")
+    conn.execute('INSERT INTO pass_runs (pass, started_at, finished_at, status, done, "left", error) '
+                 "VALUES (?,?,?,?,?,?,?)", (name, stamp, stamp, status, done, left, error))
+    conn.commit()
+    conn.close()
+
+
+def _passes(client):
+    code, body = _status(client, "?sections=passes")
+    assert code == 200, body
+    sec = body["sections"]["passes"]
+    return sec, {p["name"]: p for p in sec["passes"]}
+
+
+def test_passes_section_reports_last_run_done_and_live_left(pulse):
+    _pass_run(pulse.db, "resettle", status="ok", started=datetime.now() - timedelta(minutes=5),
+              done=3, left=9)
+    pulse.left["resettle"] = 5
+    sec, by = _passes(pulse)
+    assert [p["name"] for p in sec["passes"]] == ["resettle", "triage", "extract"]
+    assert sec["enabled"] is False and sec["tick_minutes"] == 15 and sec["busy"] is False
+    r = by["resettle"]
+    assert r["last_run"]["status"] == "ok"
+    assert r["done"] == 3
+    assert r["left"] == 5                       # live count, not the journaled 9
+    assert r["late"] is False
+    assert by["triage"]["last_run"] is None and by["triage"]["late"] is False
+
+
+def test_pass_with_work_left_and_old_last_ok_run_is_late(pulse):
+    old = datetime.now() - timedelta(hours=2)    # older than 3 ticks of 15 min
+    _pass_run(pulse.db, "resettle", status="ok", started=old, done=25)
+    _pass_run(pulse.db, "resettle", status="error", started=datetime.now() - timedelta(minutes=1),
+              error="RuntimeError: boom")
+    _pass_run(pulse.db, "triage", status="ok", started=old)
+    pulse.left.update(resettle=40, triage=0, extract=3)
+    _, by = _passes(pulse)
+    assert by["resettle"]["late"] is True
+    assert by["resettle"]["last_run"]["status"] == "error"
+    assert by["resettle"]["last_error"]["error"] == "RuntimeError: boom"
+    assert by["triage"]["late"] is False        # nothing left to do
+    assert by["extract"]["late"] is True        # work left and never an ok run
+
+
+def test_pass_is_not_late_while_a_call_is_active(pulse):
+    _pass_run(pulse.db, "resettle", status="busy", started=datetime.now() - timedelta(hours=2))
+    pulse.left["resettle"] = 40
+    pulse.busy["on"] = True
+    sec, by = _passes(pulse)
+    assert sec["busy"] is True
+    assert by["resettle"]["late"] is False
+
+
+def test_extract_reports_waiting_budget_and_is_not_late_on_the_cap(pulse):
+    _pass_run(pulse.db, "extract", status="ok", started=datetime.now() - timedelta(hours=3), done=3)
+    _pass_run(pulse.db, "extract", status="skipped", started=datetime.now() - timedelta(minutes=2),
+              error="budget")
+    pulse.left["extract"] = 12
+    pulse.budget.update(spent_usd=2.25, exhausted=True, waiting_budget=12)
+    sec, by = _passes(pulse)
+    assert by["extract"]["waiting_budget"] == 12
+    assert by["extract"]["late"] is False
+    assert sec["budget"] == {"budget_usd": 2.0, "spent_usd": 2.25, "exhausted": True,
+                             "waiting_budget": 12}
+
+
+def test_passes_section_uses_the_running_scheduler(pulse):
+    class _Sched:
+        tick = 5 * 60.0
+        passes = [passes.Pass("close_idle", lambda *a, **k: {"done": 0}, left=lambda db: 1)]
+
+    pulse.app.extensions["pass_scheduler"] = _Sched()
+    sec, by = _passes(pulse)
+    assert sec["enabled"] is True and sec["tick_minutes"] == 5
+    assert list(by) == ["close_idle"] and by["close_idle"]["late"] is True
+
+
+def test_passes_section_counts_backlog_proposals(pulse):
+    assert _passes(pulse)[0]["backlog"] is None     # no tasks table: unknown, not a 500
+    conn = sqlite3.connect(pulse.db)
+    conn.execute("CREATE TABLE action_items (id INTEGER PRIMARY KEY, status TEXT, "
+                 "backlog INTEGER NOT NULL DEFAULT 0, dup_of INTEGER)")
+    for status, backlog, dup in (("proposed", 1, None), ("proposed", 1, None),
+                                 ("proposed", 1, 1), ("proposed", 0, None), ("open", 1, None)):
+        conn.execute("INSERT INTO action_items (status, backlog, dup_of) VALUES (?, ?, ?)",
+                     (status, backlog, dup))
+    conn.commit()
+    conn.close()
+    sec, _ = _passes(pulse)
+    assert sec["backlog"] == 2
 
 
 # --- POST /api/pipes/<name>/run ------------------------------------------------------

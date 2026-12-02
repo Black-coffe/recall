@@ -544,8 +544,19 @@ def label_uncategorized(db_path: str, *, min_confidence: float = KNN_MIN_CONFIDE
                     "SELECT COALESCE(summary_json, substr(COALESCE(polished_text, "
                     "transcript_text), 1, 1500)) AS body FROM transcriptions WHERE id = ?",
                     (r["id"],)).fetchone()
-            picked = _ask_claude_category(title, (row["body"] if row else "") or "", cats,
-                                          stats)
+            # privacy-whole-1128: a record with a stop word (or one in a private direction)
+            # is not shown to Claude; a failed check shows nothing either
+            from app.services import privacy
+            try:
+                allowed = privacy.record_allowed(db_path, r["id"])
+            except privacy.PrivacyError:
+                allowed = False
+            if not allowed:
+                stats["claude_private"] = stats.get("claude_private", 0) + 1
+                picked = None
+            else:
+                picked = _ask_claude_category(title, (row["body"] if row else "") or "", cats,
+                                              stats)
             if picked:
                 cat_id = picked
                 cat_name = dict(cats).get(picked, "")

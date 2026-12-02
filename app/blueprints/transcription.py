@@ -31,7 +31,7 @@ from app.core import auth
 from app.core.i18n import tr
 from app.repositories import transcriptions as tx_repo
 from app.services import categories as cat_svc
-from app.services import dedup_audio, meta_suggest, record_meta, transcript_ai, transcription_run, vocabulary
+from app.services import dedup_audio, enrichment, meta_suggest, record_meta, transcript_ai, transcription_run, vocabulary
 from app.utils.audio import extract_audio_from_video as _extract_audio_raw
 from app.utils.files import allowed_file, format_srt_timestamp, is_video_file
 from app.utils.fts import sanitize_fts_query
@@ -370,6 +370,18 @@ def get_history():
             'COALESCE(t.meeting_date, t.created_at)', since_val, until_val)
         extra_sql = cat_frag + tags_frag + date_frag
         extra_params = cat_params + tags_params + date_params
+        # privacy-whole-1128: for a non-UI reader (MCP) a record of a private direction does not
+        # exist, in the total too; stop-word records are dropped from the page below. The UI sees all.
+        from app.services import privacy
+        non_ui = auth.classify_request()[0] != 'ui'
+        if non_ui:
+            try:
+                priv_frag, priv_params = privacy.private_category_sql(conn, 't.category_id')
+            except privacy.PrivacyError:
+                return jsonify({'success': False, 'error_code': 'PRIVACY_CHECK_FAILED',
+                                'error': tr('knowledge.memory.err.privacy_unverified')}), 503
+            extra_sql += priv_frag
+            extra_params += priv_params
 
         count_sql = f'SELECT COUNT(*) FROM transcriptions t {where_sql}{extra_sql}'
         total = c.execute(count_sql, params + extra_params).fetchone()[0]
@@ -432,14 +444,27 @@ def get_history():
         ids = [row['id'] for row in transcriptions]
         tags_map = cat_svc.tags_for(conn, ids)
         suggested_map = {tid: cat_svc.suggested_tags(conn, tid) for tid in ids}
+        # privacy-whole-1128: a private record is never enriched by Claude; the row says so
+        # ("not enriched: private") instead of looking broken. The mark is display only.
+        try:
+            private_ids = privacy.private_records_conn(conn, ids)
+        except privacy.PrivacyError:
+            if non_ui:
+                return jsonify({'success': False, 'error_code': 'PRIVACY_CHECK_FAILED',
+                                'error': tr('knowledge.memory.err.privacy_unverified')}), 503
+            logger.warning("history: privacy marks not computed")
+            private_ids = set()
 
     items = []
     for t in transcriptions:
+        if non_ui and t['id'] in private_ids:
+            continue
         item = dict(t)
         item['has_media'] = _has_media(item.pop('file_path', None))
         item['display_name'] = record_meta.display_name(item)
         item['tags'] = tags_map.get(item['id'], [])
         item['suggested_tags'] = suggested_map.get(item['id'], [])
+        item['private'] = item['id'] in private_ids
         items.append(item)
 
     return jsonify({
@@ -547,6 +572,19 @@ def retranscribe_transcription(transcription_id):
     return jsonify({'success': True, **res}), 202
 
 
+def _hidden_from_caller(tid) -> bool:
+    """privacy-whole-1128: for a non-UI reader (MCP) a private record does not exist; a failed check
+    hides it too. The UI sees every record."""
+    if auth.classify_request()[0] == 'ui':
+        return False
+    from app.services import privacy
+    try:
+        return not privacy.record_allowed(current_app.config['DATABASE'], tid)
+    except privacy.PrivacyError:
+        logger.warning("privacy: record %s not verified - hidden from a non-UI caller", tid)
+        return True
+
+
 def _record_missing(conn, tid):
     return conn.execute('SELECT 1 FROM transcriptions WHERE id = ? AND deleted_at IS NULL',
                         (tid,)).fetchone() is None
@@ -556,7 +594,7 @@ def _record_missing(conn, tid):
 def list_transcript_versions(transcription_id):
     from app.services import retranscribe, transcript_versions as tv
     with _get_db() as conn:
-        if _record_missing(conn, transcription_id):
+        if _record_missing(conn, transcription_id) or _hidden_from_caller(transcription_id):
             return _retranscribe_error('NOT_FOUND')
         listing = tv.list_versions(conn, transcription_id)
     return jsonify({'success': True, 'active_version_id': listing['active_version_id'],
@@ -569,7 +607,7 @@ def list_transcript_versions(transcription_id):
 def get_transcript_version(transcription_id, version_id):
     from app.services import transcript_versions as tv
     with _get_db() as conn:
-        if _record_missing(conn, transcription_id):
+        if _record_missing(conn, transcription_id) or _hidden_from_caller(transcription_id):
             return _retranscribe_error('NOT_FOUND')
         version = tv.get_version(conn, transcription_id, version_id)
     if version is None:
@@ -690,6 +728,9 @@ def suggest_transcription_meta(transcription_id):
         }), 409
 
     try:
+        if _hidden_from_caller(transcription_id):
+            # the very answer `suggest` gives for an id that does not exist
+            raise meta_suggest.SuggestError(tr("svc_embed.suggest.not_found"), 404)
         with _get_db() as conn:
             result = meta_suggest.suggest(conn, transcription_id)
     except meta_suggest.SuggestError as e:
@@ -721,6 +762,8 @@ def delete_transcription(transcription_id):
                 'UPDATE transcriptions SET deleted_at = ? WHERE id = ?',
                 (time.time(), transcription_id),
             )
+            # N24: entity rollups skip the trash; same transaction as the write (plan A7).
+            enrichment.recompute_entities_for_transcriptions(conn, [transcription_id])
             conn.commit()
         return jsonify({"success": True, "id": transcription_id})
     except Exception as e:
@@ -743,6 +786,7 @@ def restore_transcription(transcription_id):
                 'UPDATE transcriptions SET deleted_at = NULL WHERE id = ?',
                 (transcription_id,),
             )
+            enrichment.recompute_entities_for_transcriptions(conn, [transcription_id])
             conn.commit()
         return jsonify({"success": True, "id": transcription_id})
     except Exception as e:
@@ -769,6 +813,8 @@ def bulk_delete_transcriptions():
                 f'SELECT id, file_path, source_type FROM transcriptions WHERE id IN ({placeholders})',
                 ids,
             ).fetchall()
+            # Read before the delete: the FK cascade removes the link rows.
+            entity_ids = enrichment.entity_ids_for_transcriptions(conn, ids)
             # Phase 10.3: clean the speaker map before deleting transcriptions
             conn.execute(
                 f'DELETE FROM transcription_speaker_map WHERE transcription_id IN ({placeholders})',
@@ -779,6 +825,7 @@ def bulk_delete_transcriptions():
                 ids,
             )
             conn.execute(f'DELETE FROM transcriptions WHERE id IN ({placeholders})', ids)
+            enrichment._recompute_entity_aggregates(conn, set(entity_ids))
             conn.commit()
 
         deleted_files = 0

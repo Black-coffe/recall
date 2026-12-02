@@ -203,6 +203,15 @@ def test_automation_status_proxies_sections(api):
     assert calls[1][2]["params"] == {"sections": "calls,pipes"}
 
 
+def test_automation_status_documents_the_passes_pulse(api):
+    calls, _ = api
+    m.automation_status(["passes"])
+    assert calls[0][2]["params"] == {"sections": "passes"}
+    doc = m.automation_status.__doc__
+    for word in ("passes", "late", "left", "waiting_budget"):
+        assert word in doc
+
+
 # --- pipes --------------------------------------------------------------------------------------
 
 def test_pipes_run_posts_and_waits_for_the_job(api):

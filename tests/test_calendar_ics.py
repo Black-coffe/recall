@@ -167,6 +167,28 @@ def test_second_sync_is_idempotent_and_vanished_occurrence_is_cancelled(db, monk
     assert len(_events(db)) == len(before)                        # nothing is deleted
 
 
+def _data_gen(db):
+    conn = sqlite3.connect(db)
+    try:
+        return conn.execute("SELECT gen FROM data_generation WHERE id = 1").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_unchanged_sync_leaves_the_change_counter_alone(db, monkeypatch):
+    """Review round 2: the 15-minute poller must not wake an idle page when the feed is the same."""
+    sid = _connect(db, "Google", GOOGLE_URL, GOOGLE_FEED, monkeypatch)["source_id"]
+    ci.sync_source(db, sid, fetch=lambda _u: GOOGLE_FEED, now=NOW)
+    gen = _data_gen(db)
+    later = NOW.replace(minute=15)
+    ci.sync_source(db, sid, fetch=lambda _u: GOOGLE_FEED, now=later)
+    assert _data_gen(db) == gen
+    renamed = GOOGLE_FEED.replace("Стендап (перенесено)".encode(), "Стендап (новий час)".encode())
+    assert renamed != GOOGLE_FEED
+    ci.sync_source(db, sid, fetch=lambda _u: renamed, now=later)
+    assert _data_gen(db) > gen
+
+
 def test_two_sources_keep_their_own_events_and_attendee_counts(db, monkeypatch):
     g = _connect(db, "Google", GOOGLE_URL, GOOGLE_FEED, monkeypatch)
     o = _connect(db, "Outlook Datalink", OUTLOOK_URL, OUTLOOK_FEED, monkeypatch)

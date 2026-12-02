@@ -1,15 +1,16 @@
-/* Recall service worker — full offline app shell + read-only API cache.
+/* Recall service worker — offline app shell; API responses are never cached.
  *
  * Strategies:
  *   - HTML/navigation:    network-first, fall back to cache, final fall back to '/'.
- *   - /static/* (local):  stale-while-revalidate (fast from cache + background update).
- *   - CDN (origin !=):    cache-first (versioned URLs Inter/FontAwesome/Tippy — stable).
- *   - /api/* GET:         network-first with a cache fallback (data may be stale, but better than nothing).
+ *   - /static/* (local):  network-first (revalidates the HTTP cache), cache only when offline.
+ *   - CDN (origin !=):    cache-first in its own cache (versioned URLs Inter/FontAwesome/Tippy — stable).
+ *   - /api/*:             network only, navigations too. Archive data (private records
+ *                         included) never lands in the browser cache (privacy-whole-1128).
  *   - SSE (Accept: text/event-stream or path /stream): not cached (browser default).
  *   - POST/PATCH/DELETE:  not cached.
  *
- * What does NOT work offline (deliberately): transcription, recording, ask/stream, polish, backup.
- * What works: opening the page, viewing history, entities, tasks (from cache).
+ * What does NOT work offline (deliberately): every screen's data, transcription, recording, ask.
+ * What works: opening the page shell.
  */
 
 // Bump on any app shell change (JS/CSS/HTML), so the SW drops the old cache and serves
@@ -119,6 +120,12 @@
 // v99 — counts: entity type chips (/entities) and the speakers total (/speakers).
 // v100 — /speakers: "Ви" can be selected for a merge and is then the only keeper.
 // v102 — settings: Google section (accounts, Drive toggle, gated disconnect); mail: Google badge and Settings link.
+// v105 — privacy: the /api/* cache branch is gone (an /api/ navigation passes through too); CDN
+//        entries moved to recall-cdn-*; activate deletes the old recall-runtime-* cache with the
+//        API responses it stored.
+// v105 kept — recording-save-cache-1202 S3: /static/* is network-first and a new worker activates on
+//        install (skipWaiting); an idle page reloads on controllerchange (shell.js). VERSION now only
+//        names the caches to clean up: freshness no longer depends on remembering to bump it.
 //
 // CHECKLIST for a version bump (minimum manual work, no build step):
 //   1. An edit in JS/CSS under /static/ → just increase VERSION below + add a
@@ -130,9 +137,9 @@
 //   3. A new asset with NO tag in shell.html (an icon from
 //      manifest.webmanifest, another file that only JS references
 //      by a string) → add it by hand to FALLBACK_SHELL below.
-const VERSION = 'recall-v103';
+const VERSION = 'recall-v105';
 const STATIC_CACHE = `recall-static-${VERSION}`;
-const RUNTIME_CACHE = `recall-runtime-${VERSION}`;
+const CDN_CACHE = `recall-cdn-${VERSION}`;
 
 // Minimal manual list: only what is NOT discovered by parsing
 // shell.html (has no <script src>/<link href> of its own — the manifest references
@@ -177,22 +184,21 @@ self.addEventListener('install', (event) => {
         const shellUrls = await deriveAppShellUrls();
         // Each asset separately, so that 1 failure does not bury the whole install.
         await Promise.all(shellUrls.map((url) =>
-            cache.add(url).catch((err) => console.warn('[sw] precache skip', url, err.message))
+            cache.add(new Request(url, { cache: 'no-cache' })).catch((err) => console.warn('[sw] precache skip', url, err.message))
         ));
-        // We do NOT call self.skipWaiting() here — the new worker stays
-        // "waiting" until the client explicitly asks (the SKIP_WAITING
-        // message from shell.js, after a click on «Оновити» in the toast). This way
-        // an open tab never switches to new modules in the middle of a
-        // session without the user's knowledge.
+        // Activate at once: a waiting worker kept serving the old code until a toast click.
+        // shell.js reloads the page on controllerchange only when it is idle.
+        await self.skipWaiting();
     })());
 });
 
 self.addEventListener('activate', (event) => {
     event.waitUntil((async () => {
-        // Delete old cache versions (the previous VERSION).
+        // Delete old cache versions (the previous VERSION) and any older runtime cache
+        // that still holds stored /api/* responses.
         const keys = await caches.keys();
         await Promise.all(keys
-            .filter((k) => k.startsWith('recall-') && k !== STATIC_CACHE && k !== RUNTIME_CACHE)
+            .filter((k) => k.startsWith('recall-') && k !== STATIC_CACHE && k !== CDN_CACHE)
             .map((k) => caches.delete(k)));
         // Take control of all tabs at once (without reload).
         await self.clients.claim();
@@ -213,13 +219,13 @@ self.addEventListener('fetch', (event) => {
 
     // CDN (another origin) — cache-first. Versioned URLs are stable.
     if (url.origin !== self.location.origin) {
-        event.respondWith(cacheFirst(req, RUNTIME_CACHE));
+        event.respondWith(cacheFirst(req, CDN_CACHE));
         return;
     }
 
-    // Local static — stale-while-revalidate.
+    // Local static — network-first, the cache only when the server is unreachable.
     if (url.pathname.startsWith('/static/')) {
-        event.respondWith(staleWhileRevalidate(req, STATIC_CACHE));
+        event.respondWith(networkFirstStatic(req, STATIC_CACHE));
         return;
     }
 
@@ -229,19 +235,17 @@ self.addEventListener('fetch', (event) => {
     // Telegram Mini App: its own page and headers, never cached, never the SPA shell.
     if (url.pathname.startsWith('/tg/') || url.pathname.startsWith('/api/tg/')) return;
 
+    // Archive data: network passthrough, never stored, a tab opened on an /api/ URL included
+    // (it is a navigation, and the HTML branch below stores what it fetches).
+    if (url.pathname.startsWith('/api/')) return;
+
     // HTML navigation (the root or a direct entry into /something) — network-first with a fallback to '/'.
     if (req.mode === 'navigate' || accept.includes('text/html')) {
         event.respondWith(networkFirstFallback(req, STATIC_CACHE, '/'));
         return;
     }
 
-    // /api/* GET — network-first with a cache fallback (we see stale data offline).
-    if (url.pathname.startsWith('/api/')) {
-        event.respondWith(networkFirstFallback(req, RUNTIME_CACHE, null));
-        return;
-    }
-
-    // Everything else — network passthrough.
+    // Everything else — network passthrough, never stored.
 });
 
 // ============ helpers ============
@@ -259,14 +263,20 @@ async function cacheFirst(req, cacheName) {
     }
 }
 
-async function staleWhileRevalidate(req, cacheName) {
+// The server is local, so asking it first costs nothing. `cache: 'no-cache'` makes the browser
+// revalidate its own HTTP cache too (a 304 is cheap): Flask sends no max-age, and heuristic
+// freshness from Last-Modified could otherwise hand back old code. A navigation request cannot
+// take a RequestInit, so it is fetched as is.
+async function networkFirstStatic(req, cacheName) {
     const cache = await caches.open(cacheName);
-    const cached = await cache.match(req);
-    const networkPromise = fetch(req).then((resp) => {
+    try {
+        const resp = req.mode === 'navigate' ? await fetch(req) : await fetch(req, { cache: 'no-cache' });
         if (resp && resp.ok) cache.put(req, resp.clone());
         return resp;
-    }).catch(() => null);
-    return cached || (await networkPromise) || new Response('offline', { status: 503 });
+    } catch (_) {
+        const cached = await cache.match(req);
+        return cached || new Response('offline', { status: 503, statusText: 'Offline' });
+    }
 }
 
 async function networkFirstFallback(req, cacheName, fallbackUrl) {
@@ -288,7 +298,7 @@ async function networkFirstFallback(req, cacheName, fallbackUrl) {
     }
 }
 
-// Lets the page ask a new SW version to activate instantly.
+// Kept for tabs still running the previous shell.js, which asks a waiting worker to activate.
 self.addEventListener('message', (event) => {
     if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting();
 });

@@ -1637,3 +1637,64 @@ def test_v66_pipe_runs_text_is_additive_and_idempotent(tmp_path: Path):
         assert _schema_version(conn) >= 66
     finally:
         conn.close()
+
+
+def test_v67_pass_runs_journal(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    init_database(db)                      # repeated run - no errors
+    conn = sqlite3.connect(db)
+    try:
+        cols = _columns(conn, 'pass_runs')
+        assert {'pass', 'started_at', 'finished_at', 'status', 'done', 'left',
+                'cost_usd', 'error'} <= set(cols)
+        assert _schema_version(conn) >= 67
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO pass_runs (pass, started_at, status) "
+                         "VALUES ('x', '2026-11-28T10:00:00', 'weird')")
+    finally:
+        conn.close()
+
+
+def test_v68_action_items_backlog_is_additive_and_idempotent(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    init_database(db)                      # repeated run - no errors
+    conn = sqlite3.connect(db)
+    try:
+        cols = _columns(conn, 'action_items')
+        assert 'backlog' in cols
+        assert cols['backlog']['notnull']
+        assert _schema_version(conn) >= 68
+        conn.execute("INSERT INTO action_items (transcription_id, task) VALUES (1, 't')")
+        assert conn.execute("SELECT backlog FROM action_items").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_v69_data_generation_upgrades_a_v68_db(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    conn = sqlite3.connect(db)
+    try:                                   # roll the DB back to v68 with data in it
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' "
+                                    "AND name LIKE 'datagen_%'").fetchall():
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute("DROP TABLE data_generation")
+        conn.execute("DELETE FROM schema_versions WHERE version = 69")
+        conn.execute("INSERT INTO transcriptions (source_type, source_name) VALUES ('file', 'old')")
+        conn.commit()
+    finally:
+        conn.close()
+    init_database(db)
+    init_database(db)                      # repeated run - no errors, still one row
+    conn = sqlite3.connect(db)
+    try:
+        assert _schema_version(conn) >= 69
+        assert conn.execute("SELECT id, gen FROM data_generation").fetchall() == [(1, 0)]
+        conn.execute("UPDATE transcriptions SET source_name = 'new'")
+        assert conn.execute("SELECT gen FROM data_generation").fetchone()[0] == 1
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO data_generation (id, gen) VALUES (2, 0)")
+    finally:
+        conn.close()

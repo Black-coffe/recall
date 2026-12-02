@@ -1,8 +1,24 @@
 # ADR-033: The privacy filter sits at the MCP egress, fails closed, and uses one stop-list shared by every outgoing channel
 
-- Status: proposed
+- Status: proposed; partly superseded on 2026-11-28 by spec `privacy-whole-1128` (see the note below)
 - Date: 2026-10-14
 - Spec: docs/specs/mcp-visual-privacy
+
+> **Note (2026-11-28, `privacy-whole-1128`).** The filter now covers whole records, not only visual
+> data, and it no longer lives only at the MCP egress. The same `app/services/privacy.py` core (one
+> `private.txt`, one `RECALL_PRIVATE_CATEGORIES`) decides, per call and failing closed:
+> - MCP read tools drop every record of a private direction or with a stop word in its text; a
+>   direct fetch by id gets the tool's not-found answer. Proxy tools are filtered in app.py routes
+>   for any caller without the server-side UI token, so the invariant "not in `app.py` routes" no
+>   longer holds; the UI still sees everything.
+> - No record-bound path sends such a record's text to Anthropic, the web UI included, so
+>   "ask_archive from the UI is not filtered" no longer holds for the text sent to Claude.
+> - The visual read tools (`get_visual_timeline`, `get_frame`, `get_frames_for_text`) answer a
+>   private record, by direction or stop word, exactly as a missing id; `search_visual` drops it.
+> - Known gaps: the write tool `video_analyze` still refuses a private-direction record with
+>   `PRIVATE`; a stop-word-only private record still counts in the non-UI `/api/history` total;
+>   aggregate tools keep counts; the live call itself is out of scope (a recording has no direction
+>   during the call), while archive evidence sent in copilot escalation is filtered.
 
 ## Context
 Masking (ADR-030) covers passwords and tokens, but not the rest of what is on screen. Frames, screen

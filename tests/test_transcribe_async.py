@@ -415,6 +415,31 @@ class TestInheritance:
         job = _finish(env, r.get_json()["job_id"])
         assert _tx_row(env, job.meta["transcription_id"])["description"] == "Свій опис"
 
+    def test_library_recording_job_dates_the_transcript_by_the_recording(self, env):
+        """Review round 1: a call transcribed later (a recovered one) keeps its own day."""
+        aid = _library_row(env, name="Дзвінок 4 серпня.mp3")
+        with get_db_connection(env.db) as conn:
+            conn.execute("UPDATE audio_downloads SET source_type = 'recording', "
+                         "recording_session_id = 'rec_серпень', created_at = '2026-08-04 10:00:00' "
+                         "WHERE id = ?", (aid,))
+            conn.commit()
+        r = _post(env, {"source": "library", "audio_download_id": aid})
+        job = _finish(env, r.get_json()["job_id"])
+        assert job.state == "completed", job.error
+        assert _tx_row(env, job.meta["transcription_id"])["meeting_date"] == "2026-08-04"
+        # Review round 2: Library shows and sorts by created_at, so it carries the recording's moment too.
+        assert str(_tx_row(env, job.meta["transcription_id"])["created_at"])[:10] == "2026-08-04"
+
+    def test_fresh_recording_job_is_dated_now(self, env):
+        """Review round 2: the normal save path (not a library row) keeps CURRENT_TIMESTAMP."""
+        from datetime import datetime, timezone
+        sid, _ = _finalized_recording(env)
+        r = _post(env, {"source": "recording", "recording_session_id": sid})
+        job = _finish(env, r.get_json()["job_id"])
+        assert job.state == "completed", job.error
+        stamp = str(_tx_row(env, job.meta["transcription_id"])["created_at"])
+        assert stamp[:10] == datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
     def test_recording_job_links_the_manifest_participants(self, env):
         from app.services import enrichment
         with get_db_connection(env.db) as conn:

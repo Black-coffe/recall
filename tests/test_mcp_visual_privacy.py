@@ -60,9 +60,13 @@ def _seg(text, desc=None):
 
 @pytest.mark.parametrize('tid', [2, 3])
 def test_private_record_refused_everywhere_without_api(db, api, tid):
-    for call in (lambda: m.video_analyze(tid), lambda: m.get_visual_timeline(tid),
-                 lambda: m.get_frame(tid, t=1), lambda: m.get_frames_for_text(tid, query='так')):
-        assert call()['error_code'] == 'PRIVATE'
+    # the read tools answer as for a missing id (privacy-whole-1128), the write tool refuses
+    assert m.video_analyze(tid)['error_code'] == 'PRIVATE'
+    for call, code in ((lambda: m.get_visual_timeline(tid), 'NOT_FOUND'),
+                       (lambda: m.get_frame(tid, t=1), 'NO_VIDEO'),
+                       (lambda: m.get_frame(tid, from_sec=0, to_sec=5), 'NOT_FOUND'),
+                       (lambda: m.get_frames_for_text(tid, query='так'), 'NOT_FOUND')):
+        assert call()['error_code'] == code
     assert api.calls == []
 
 
@@ -116,11 +120,12 @@ def test_search_visual_checks_full_frame_text_and_private(db, api):
 
 
 def test_unreadable_stop_list_hides_text(db, api, tmp_path):
+    # the record itself cannot be checked for stop words: the read tool refuses outright
     (tmp_path / 'private.txt').write_bytes(b'\xff\xfe\xfa')
     api.responses['visual-timeline'] = {'transcription_id': 1, 'status': 'ready',
                                         'items': [_seg('Бюджет')]}
-    res = m.get_visual_timeline(1)
-    assert res['items'] == [] and res['private_hidden'] == 1
+    assert m.get_visual_timeline(1)['error_code'] == 'PRIVACY_CHECK_FAILED'
+    assert api.calls == []
 
 
 def test_mode_text_refuses_frames_only(db, api, monkeypatch):
@@ -197,13 +202,13 @@ def test_grep_archive_hides_screen_matches_and_context(db):
     _grep_db(db)
     res = m.grep_archive('бюджет', context=1)
     got = {(x['transcription_id'], x['chunk_index']) for x in res['matches']}
-    assert got == {(1, 0), (1, 2), (2, 1)}
-    assert res['private_hidden'] == 2 and res['count'] == 3
+    # record 2 lies in «Особисте»: since privacy-whole-1128 its spoken chunks are hidden too
+    assert got == {(1, 0), (1, 2)}
+    assert res['private_hidden'] == 3 and res['count'] == 2
     by = {(x['transcription_id'], x['chunk_index']): x for x in res['matches']}
     # a neighbouring screen chunk with a stop word is removed from the context; a clean screen one stays
     assert [c['chunk_index'] for c in by[(1, 0)]['context_after']] == []
     assert [c['chunk_index'] for c in by[(1, 2)]['context_before']] == []
-    assert [c['chunk_index'] for c in by[(2, 1)]['context_before']] == []
 
 
 def test_grep_archive_check_failure_hides_screen_and_context(db, monkeypatch):

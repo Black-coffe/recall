@@ -667,6 +667,174 @@ def _watched_folder_remove(conn, va, body):
                    count, False)
 
 
+# agent-intake-dialog-1128: narrowing what Recall collects. Names come from the DB or the manifest;
+# the application names of a retarget are the requester's and are only ever cut and quoted.
+
+def _flag_off(body, field: str) -> None:
+    """The body turns ``field`` off with the one value the view takes, ``False``: the views refuse
+    every other value with 400, so the gate refuses it before any dialog."""
+    if not isinstance(body, dict):
+        raise Unsummarisable("bad_body")
+    if body.get(field) is not False:
+        raise Unsummarisable("bad_flag")
+
+
+def _chat_disable_summary(conn, chat_id, extra=None):
+    row = conn.execute("SELECT chat_id, title, username, enabled FROM tg_monitored_chats WHERE chat_id = ?",
+                       (chat_id,)).fetchone()
+    if row is None:
+        return None, None
+    name = row["title"] or row["username"] or str(chat_id)
+    return Summary("telegram_disable_chat", "chat", _cut(name), str(chat_id), 0, True, extra=extra), row
+
+
+def _telegram_disable_chat(conn, va, body):
+    chat_id = va.get("chat_id")
+    summary, row = _chat_disable_summary(conn, chat_id)
+    if summary is not None and not row["enabled"]:
+        raise Precondition("already_disabled", 200, {
+            "success": True, "chat_id": chat_id, "enabled": False, "event_id": None,
+            "recovery": "telegram_enable_chat"})
+    return summary
+
+
+def _upsert_identity_refusal(conn, chat_id: int, body: dict) -> None:
+    """The view's own refusal of an agent rename (``_chats_upsert_agent``), answered before any
+    dialog: a non-string identity is 400, a changed one is 403."""
+    from app.blueprints.telegram import _identity_norm
+    row = conn.execute("SELECT title, username, chat_type FROM tg_monitored_chats WHERE chat_id = ?",
+                       (chat_id,)).fetchone()
+    if row is None:
+        return
+    for field in ("title", "username", "chat_type"):
+        if field not in body:
+            continue
+        value = body[field]
+        if value is not None and not isinstance(value, str):
+            code = "INVALID_ARGUMENT"
+            status = 400
+        elif _identity_norm(value) != _identity_norm(row[field]):
+            code = "FORBIDDEN"
+            status = 403
+        else:
+            continue
+        raise Precondition("rename_ui_only", status, {
+            "success": False, "error": tr("telegram.err.renameUiOnly"), "error_code": code})
+
+
+def _telegram_upsert_disable(conn, va, body):
+    """``POST /api/telegram/chats`` turning a chat off, and the direction it sets on the way. A
+    string flag is refused: the view reads it with ``bool()``, so "false" would not mean off."""
+    if not isinstance(body, dict):
+        raise Unsummarisable("bad_body")
+    enabled = body.get("enabled", True)
+    if isinstance(enabled, str) or not (enabled is None or isinstance(enabled, int)) or enabled:
+        raise Unsummarisable("bad_flag")
+    raw = body.get("chat_id")
+    if isinstance(raw, bool):
+        raise Unsummarisable("bad_chat")
+    try:
+        chat_id = int(raw)
+    except (TypeError, ValueError):
+        raise Unsummarisable("bad_chat") from None
+    _upsert_identity_refusal(conn, chat_id, body)
+    extra = None
+    if "category_id" in body:
+        cid = body["category_id"]
+        if cid in (None, "", "null"):
+            extra = ""
+        else:
+            val, ok = _int_or_none(cid)
+            direction = _category(conn, val) if ok and val is not None else None
+            if direction is None:
+                raise Unsummarisable("not_found")
+            extra = _cut(direction["name"])
+    summary, _row = _chat_disable_summary(conn, chat_id, extra)
+    return summary
+
+
+def _recording_live(va):
+    """``(sid, manifest, elapsed)`` of a live agent session, ``None`` for the view's own 404/503;
+    an owner-class session is the view's 403 (``_owner_session_refusal``)."""
+    from app.services.recording import guards
+    found = _recording(va)
+    if found is None:
+        return None
+    _service, sid, manifest, live, elapsed = found
+    if guards.is_owner_session(manifest):
+        raise Precondition("owner_session", 403, {
+            "success": False, "error": tr("capture.err.owner_session"), "error_code": "OWNER_SESSION",
+            "started_by": manifest.get("started_by") or "ui"})
+    if not live:
+        return None
+    return sid, manifest, elapsed
+
+
+def _recording_pause(conn, va, body):
+    found = _recording_live(va)
+    if found is None:
+        return None
+    sid, manifest, elapsed = found
+    if manifest.get("status") == "paused":
+        raise Precondition("already_paused", 200, {"success": True, "session_id": sid, "status": "paused"})
+    name = manifest.get("name") or manifest.get("auto_name") or sid
+    return Summary("recording_pause", "recording", _cut(name), str(sid), int(elapsed // 60), True,
+                   extra="agent")
+
+
+def _source_text(mode: str, apps) -> str:
+    names = ",".join(_cut(a, 40).replace("|", "").replace(":", "").replace(",", "") for a in apps or [])
+    return f"{mode}:{names}"
+
+
+def _recording_narrow(conn, va, body):
+    """A retarget to fewer applications: what the stream records now (the manifest) and after."""
+    from app.services.recording.audio_source import SystemSpec, UnsupportedSourceSpecError
+    from app.services.recording.session_store import STREAM_SYSTEM, SessionStore
+    if not isinstance(body, dict):
+        raise Unsummarisable("bad_body")
+    found = _recording_live(va)
+    if found is None:
+        return None
+    sid, manifest, _elapsed = found
+    if STREAM_SYSTEM not in (manifest.get("streams") or {}):
+        return None  # the view answers NO_SYSTEM_STREAM
+    try:
+        spec = SystemSpec.from_dict({"mode": body.get("mode"), "apps": body.get("apps")})
+    except UnsupportedSourceSpecError:
+        raise Unsummarisable("bad_source") from None
+    current = SessionStore.stream_source(manifest, STREAM_SYSTEM)
+    name = manifest.get("name") or manifest.get("auto_name") or sid
+    extra = _source_text(current["mode"], current["apps"]) + "|" + _source_text(spec.mode, spec.apps)
+    return Summary("recording_narrow", "recording", _cut(name), str(sid), 0, True, extra=extra)
+
+
+def _copilot_disable(conn, va, body):
+    _flag_off(body, "enabled")
+    return Summary("copilot_disable", "setting", "COPILOT_ENABLED", "", 0, True)
+
+
+def _mail_label_disable(conn, va, body):
+    _flag_off(body, "enabled")
+    row = conn.execute("SELECT l.id, l.display_name, l.folder, a.address FROM mail_labels l "
+                       "JOIN mail_accounts a ON a.id = l.account_id WHERE l.id = ?",
+                       (va.get("label_id"),)).fetchone()
+    if row is None:
+        return None
+    return Summary("mail_label_disable", "mail_label", _cut(row["display_name"] or row["folder"]),
+                   str(row["id"]), 0, True, extra=_cut(row["address"]))
+
+
+def _drive_disable(conn, va, body):
+    _flag_off(body, "drive_enabled")
+    row = conn.execute("SELECT id, address FROM mail_accounts WHERE id = ? AND auth_kind = 'google'",
+                       (va.get("account_id"),)).fetchone()
+    if row is None:
+        return None
+    count = conn.execute("SELECT COUNT(*) FROM drive_files WHERE account_id = ?", (row["id"],)).fetchone()[0]
+    return Summary("drive_disable", "google_account", _cut(row["address"]), str(row["id"]), count, True)
+
+
 BUILDERS = {
     "transcription.delete_transcription": _transcript_delete,
     "transcription.bulk_delete_transcriptions": _transcript_bulk_delete,
@@ -701,6 +869,14 @@ BUILDERS = {
     # watched-folders-04
     "settings_api.add_watch_folder": _watched_folder_add,
     "settings_api.remove_watch_folder": _watched_folder_remove,
+    # agent-intake-dialog-1128
+    "telegram.tg_disable_chat": _telegram_disable_chat,
+    "telegram.tg_chats_upsert": _telegram_upsert_disable,
+    "recording.pause_recording": _recording_pause,
+    "recording.set_system_source": _recording_narrow,
+    "settings_api.toggle_copilot": _copilot_disable,
+    "mail.mail_label_patch": _mail_label_disable,
+    "settings_api.update_google": _drive_disable,
 }
 
 
@@ -786,7 +962,7 @@ def _extra_line(s: Summary, lang: str) -> str | None:
         return tr("approvals.extra.model", lang=lang, model=s.extra)
     if s.action == "transcript_version_evict":
         return tr("approvals.extra.version_drop", lang=lang, version=s.extra)
-    if s.action == "mailbox_label_enrich":
+    if s.action in ("mailbox_label_enrich", "mail_label_disable"):
         return tr("approvals.extra.mailbox", lang=lang, name=s.extra)
     if s.action == "document_import_folder":
         if s.extra is None:
@@ -810,10 +986,29 @@ def _extra_line(s: Summary, lang: str) -> str | None:
                  tr("approvals.extra.watch_claude_on" if claude == "on" else "approvals.extra.watch_claude_off",
                     lang=lang)]
         return "\n".join(lines)
+    if s.action == "telegram_disable_chat" and s.extra is not None:  # agent-intake-dialog-1128
+        if not s.extra:
+            return tr("approvals.extra.direction_none", lang=lang)
+        return tr("approvals.extra.direction", lang=lang, name=s.extra)
+    if s.action == "recording_narrow":
+        before, _, after = (s.extra or "").partition("|")
+        return tr("approvals.extra.source_change", lang=lang, before=_source_line(before, lang),
+                  after=_source_line(after, lang))
+    if s.action == "recording_pause":
+        return tr("approvals.extra.started_by_agent", lang=lang)
     if s.action in ("recording_stop", "recording_cancel_own"):  # mcp-recording-live
         return tr("approvals.extra.started_by_agent" if s.extra == "agent" else "approvals.extra.started_by_owner",
                   lang=lang)
     return None
+
+
+def _source_line(text: str, lang: str) -> str:
+    mode, _, apps = text.partition(":")
+    if mode == "include":
+        return tr("approvals.extra.source_include", lang=lang, apps=apps.replace(",", ", "))
+    if mode == "exclude":
+        return tr("approvals.extra.source_exclude", lang=lang, apps=apps.replace(",", ", "))
+    return tr("approvals.extra.source_all", lang=lang)
 
 
 def who_lines(*, actor: str, claimed_actor: str | None, claimed_tool: str | None, lang: str) -> list[str]:

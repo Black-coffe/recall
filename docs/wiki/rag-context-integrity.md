@@ -2,7 +2,7 @@
 domain: rag
 tags: [retrieval, rag, dedup, ask-log, telegram, embeddings, query-rewrite, taxonomy, tags]
 related: [map/services.md, map/blueprints.md, entity-graph-provenance, taxonomy-tree-and-tags]
-last-verified: 2026-09-23
+last-verified: 2026-11-18
 ---
 
 # RAG context: duplicates are excluded, threads are capped, order is chronological, every answer is logged
@@ -193,6 +193,22 @@ whichever list was merged last. The old comment index absent on an
 un-migrated DB is handled by dropping input lists by their `comment_*` label,
 not by slicing the list positionally — a positional slice would also drop
 rewrite-variant lists that got appended earlier in the same call.
+
+**Comments of a trashed or purged record are hidden, and entity rollups count
+only live links (4.51.0, spec `roadmap-archive-hygiene`).**
+`app.services.comment_filters.live_target_clause(alias)` (stdlib-only, so the
+stdio MCP imports it lazily) is the one SQL predicate: false for a comment with
+`target_type = 'transcription'` whose transcription is soft-deleted or no longer
+exists; comments on other target types stay visible. It is applied by the
+comments feed/list/counts (`comments.py`), the comment search branches and
+`attach_comments` (`retrieval.py`) and MCP `list_comments`. Nothing is written:
+restoring the record (`deleted_at` cleared) brings its comments back. Do not
+re-implement the filter per surface. Likewise `entities.mention_count` /
+`meeting_count` are rollups over `meeting_entities` that skip links of
+soft-deleted transcriptions (`enrichment._recompute_entity_aggregates`); every
+soft-delete, restore, hard delete and grace purge recomputes the affected
+entities in the same transaction, and `python -m app.services.enrichment
+recount-entities [--dry-run]` repairs drift.
 
 See `memory/map/services.md` (RAG section, Deduplication section) for current line-level
 detail and `docs/wiki/entity-graph-provenance.md` for the sibling rule that a

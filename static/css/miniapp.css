@@ -171,7 +171,10 @@ html, body {
 }
 .ma-actions:empty { display: none; }
 .ma-row { display: flex; gap: 8px; }
-.ma-row > .ma-btn { flex: 1 1 0; }
+.ma-row > .ma-btn { flex: 1 1 0; min-width: 0; }
+/* Three buttons in one row (proposal: Reject / Done / Postpone): tighter padding, a label may wrap. */
+.ma-row-3 { gap: 6px; }
+.ma-row-3 > .ma-btn { padding: 4px 6px; font-size: 15px; line-height: 1.15; white-space: normal; overflow-wrap: anywhere; }
 .ma-wide { width: 100%; }
 
 .ma-btn {

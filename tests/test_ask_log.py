@@ -182,8 +182,12 @@ def test_empty_search_result_writes_no_row(db, monkeypatch):
     assert _rows(db) == []
 
 
-def test_missing_table_does_not_break_the_answer(fake_claude, tmp_path):
+def test_missing_table_does_not_break_the_answer(fake_claude, tmp_path, monkeypatch):
     """The log has no right to break the answer that has already been paid for."""
+    from app.services import privacy
+    # a DB without migrations has no categories either: the privacy check (fail closed) is
+    # not what this test is about
+    monkeypatch.setattr(privacy, "cloud_chunks", lambda db, chunks: (chunks, 0))
     bare = str(tmp_path / "no_migrations.db")
     sqlite3.connect(bare).close()
     res = rag.answer_question(bare, "питання")

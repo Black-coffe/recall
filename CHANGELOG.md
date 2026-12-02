@@ -5,6 +5,40 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.51.0] — 2026-11-18
+
+### Added
+- `python -m app.services.enrichment recount-entities [--dry-run]`: a one-off recount of every entity's mention and meeting counts. The dry run writes nothing and prints how many entities would change, with a sample of old -> new counts.
+
+### Changed
+- MCP `list_comments`, the meetings in `get_entity` and `research_export` (and the UI research export) name a record by its display name (the owner's title when set), not the raw file name.
+
+### Fixed
+- Comments of a record in the trash, or of a record already purged, no longer appear in the comment feed, comment search or MCP `list_comments`; restoring the record brings them back. One shared filter (`app/services/comment_filters.py`), nothing written.
+- Entity mention and meeting counts no longer count records in the trash, and are recomputed when a record is deleted, restored, bulk-deleted, deleted by its Telegram author or purged.
+- The error-code table test also covers codes built at runtime across `app/` and `mcp_server.py` (variables, exception codes, mapping lookups, helper parameters passed from other modules).
+
+## [4.50.2] — 2026-11-17
+
+### Fixed
+- A psutil error while recording this process as a session's owner no longer stops the recording from starting: it is logged and the session is written without `owner`.
+
+## [4.50.1] — 2026-11-17
+
+### Fixed
+- Boot recovery no longer finalizes a recording another live process is still writing. A new session's manifest records its owner process (`owner: {pid, started}`), and recovery skips a session whose owner is another process that is still alive with the same start time.
+- Tests never build the recorder: `tests/conftest.py` sets `RECORDING_ENABLED=0`, so a test importing `app.py` no longer runs recovery on the live `recordings/sessions/` folder.
+
+## [4.50.0] — 2026-11-17
+
+### Added
+- Telegram Mini App task deck: a proposal card gets a Done button beside Reject and Postpone. It closes a task that was already done as `done` in one press (no Take first); the deck's undo brings the card back as a pending proposal. The three-button row is tightened to fit a 360 px phone.
+
+## [4.49.0] — 2026-11-17
+
+### Added
+- Tasks screen: a proposal row gets a third button, Done, next to Yes / No. It marks a task that was already done as `done` straight away (no Yes first) and offers the same one-step Undo, which brings the proposal back. Service worker cache `recall-v104`.
+
 ## [4.48.0] — 2026-11-15
 
 ### Added

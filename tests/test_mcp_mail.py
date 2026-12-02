@@ -113,7 +113,7 @@ def test_email_status_whitelist_and_error(monkeypatch):
     assert "error" in m.email_status()
 
 
-def test_email_status_registered_in_about():
+def test_email_status_registered_in_about(db):
     assert "email_status" in m._registered_tool_names()
     assert "email_status" in m._ABOUT_PROXY
     assert "`email_status`" in m.about()

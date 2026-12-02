@@ -31,8 +31,8 @@ from typing import Callable, Optional
 
 from app.db.connection import get_db_connection
 from app.repositories import transcriptions as tx_repo
-from app.services import (categories, commitments, embeddings, models, pricing, task_proposals,
-                          text_polishing)
+from app.services import (categories, commitments, embeddings, models, pricing, privacy,
+                          task_proposals, text_polishing)
 
 
 logger = logging.getLogger(__name__)
@@ -222,16 +222,79 @@ def _upsert_entity(
     return entity_id
 
 
+# A link row counts unless its transcription is in the trash. A link whose
+# transcription row is missing altogether still counts (no inner join, plan A4).
+_LIVE_LINK = (
+    "NOT EXISTS (SELECT 1 FROM transcriptions t "
+    "WHERE t.id = me.transcription_id AND t.deleted_at IS NOT NULL)"
+)
+
+
 def _recompute_entity_aggregates(c, entity_ids: set[int]) -> None:
-    """Recompute mention_count / meeting_count from meeting_entities (idempotent)."""
+    """Recompute mention_count / meeting_count from meeting_entities (idempotent).
+
+    Links to soft-deleted transcriptions (`deleted_at IS NOT NULL`) are not counted."""
     for eid in entity_ids:
         c.execute(
             "UPDATE entities SET "
-            "mention_count = COALESCE((SELECT SUM(mention_count) FROM meeting_entities WHERE entity_id = ?), 0), "
-            "meeting_count = COALESCE((SELECT COUNT(*) FROM meeting_entities WHERE entity_id = ?), 0), "
+            "mention_count = COALESCE((SELECT SUM(me.mention_count) FROM meeting_entities me "
+            f"WHERE me.entity_id = ? AND {_LIVE_LINK}), 0), "
+            "meeting_count = COALESCE((SELECT COUNT(*) FROM meeting_entities me "
+            f"WHERE me.entity_id = ? AND {_LIVE_LINK}), 0), "
             "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (eid, eid, eid),
         )
+
+
+def entity_ids_for_transcriptions(c, transcription_ids) -> list[int]:
+    """Entity ids linked to the given transcriptions (read before a hard delete)."""
+    ids = [int(t) for t in transcription_ids]
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    rows = c.execute(
+        f"SELECT DISTINCT entity_id FROM meeting_entities WHERE transcription_id IN ({ph})",
+        ids,
+    ).fetchall()
+    return sorted(int(r[0]) for r in rows)
+
+
+def recompute_entities_for_transcriptions(c, transcription_ids) -> list[int]:
+    """Recompute the rollups of every entity linked to these transcriptions.
+
+    Runs in the caller's transaction (no commit). Returns the entity ids recomputed."""
+    eids = entity_ids_for_transcriptions(c, transcription_ids)
+    _recompute_entity_aggregates(c, set(eids))
+    return eids
+
+
+def recount_entities(db_path: str, dry_run: bool = False, sample: int = 10) -> dict:
+    """One-off recount of every entity's rollups (ask 6).
+
+    `dry_run` computes the new numbers inside a transaction that is rolled back,
+    so it reports exactly what the real run would write."""
+    with get_db_connection(db_path) as conn:
+        before = {
+            r["id"]: (r["canonical_name"], r["mention_count"], r["meeting_count"])
+            for r in conn.execute(
+                "SELECT id, canonical_name, mention_count, meeting_count FROM entities")
+        }
+        _recompute_entity_aggregates(conn.cursor(), set(before))
+        after = {
+            r["id"]: (r["mention_count"], r["meeting_count"])
+            for r in conn.execute("SELECT id, mention_count, meeting_count FROM entities")
+        }
+        changed = [
+            {"id": eid, "name": name, "mention_count": [m0, after[eid][0]],
+             "meeting_count": [k0, after[eid][1]]}
+            for eid, (name, m0, k0) in sorted(before.items())
+            if (m0, k0) != after[eid]
+        ]
+        if dry_run:
+            conn.rollback()
+        else:
+            conn.commit()
+    return {"total": len(before), "changed": len(changed), "sample": changed[:sample]}
 
 
 # ============================================================
@@ -548,6 +611,17 @@ def _enrich_card(
         if not body_text.strip():
             return {"status": "empty", "transcription_id": transcription_id}
 
+        # privacy-whole-1128: a private record (direction or stop word) never goes to Claude,
+        # ``force`` included; the embed phase is local and still runs. Fail closed.
+        try:
+            private = transcription_id in privacy.private_records_conn(conn, [transcription_id])
+        except privacy.PrivacyError:
+            return {"status": "skipped", "transcription_id": transcription_id,
+                    "reason": "privacy_unverified"}
+        if private:
+            return {"status": "skipped", "transcription_id": transcription_id,
+                    "reason": "private"}
+
         diarized = _diarized_text_for(c, transcription_id, row["segments"])
         created_at = row["created_at"]
         existing_meeting_date = row["meeting_date"]
@@ -823,7 +897,20 @@ def _print_dry_run_report(report: dict) -> None:
         print(f"  #{item['id']}: {item['chars']} characters")
 
 
+def _print_recount_report(result: dict, dry_run: bool) -> None:
+    label = "would change" if dry_run else "changed"
+    print(f"Entities: {result['total']}, {label}: {result['changed']}")
+    for item in result["sample"]:
+        m0, m1 = item["mention_count"]
+        k0, k1 = item["meeting_count"]
+        print(f"  #{item['id']} {item['name']}: mentions {m0} -> {m1}, meetings {k0} -> {k1}")
+
+
 def _cmd(args) -> int:
+    if args.command == "recount-entities":
+        result = recount_entities(args.db, dry_run=args.dry_run)
+        _print_recount_report(result, args.dry_run)
+        return 0
     if args.command != "backfill-cards":  # pragma: no cover
         return 2
     eff_model = args.model or models.get_default_model()
@@ -862,6 +949,12 @@ def main(argv: Optional[list] = None) -> int:
     sub.add_parser(
         "backfill-cards", parents=[common],
         help="Claude card for records without summary_json (not Telegram/duplicates/deleted)")
+    rc = sub.add_parser(
+        "recount-entities",
+        help="Recompute every entity's mention/meeting counts without records in the trash "
+             "(--dry-run writes nothing). Never during a recording.")
+    rc.add_argument("--dry-run", action="store_true",
+                    help="Write nothing, print how many entities would change")
 
     args = p.parse_args(argv)
     args.dry_run = args.dry_run or args.dry_run_pre

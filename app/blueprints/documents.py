@@ -145,9 +145,12 @@ def upload_document():
     _cat_raw = request.form.get('category_id')
     category_id = int(_cat_raw) if (_cat_raw and _cat_raw.isdigit()) else None
 
-    described_sheets = _describe_tabular(parsed)   # Phase 16C (optional)
-    # doc-visuals: pictures of a PDF/PPTX; an upload is enriched, so Claude is allowed
-    document_ingest.describe_visuals(parsed, filepath, db_path=db_path, allow_claude=True)
+    # Phase 16C (optional); nothing goes to Claude for a private direction (privacy-whole-1128)
+    described_sheets = _describe_tabular(parsed, db_path=db_path, category_id=category_id)
+    # doc-visuals: pictures of a PDF/PPTX; an upload is enriched, so Claude is allowed unless the
+    # direction is private (privacy-whole-1128)
+    document_ingest.describe_visuals(parsed, filepath, db_path=db_path, allow_claude=True,
+                                     category_id=category_id)
     transcription_id = _persist_document(
         db_path, source_name=original_name, filepath=filepath, parsed=parsed,
         category_id=category_id, parse_time=parse_time,

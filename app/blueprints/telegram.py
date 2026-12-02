@@ -44,6 +44,7 @@ from app import state
 from app.core import settings as _settings
 from app.core.i18n import tr
 from app.services import categories as cat_svc
+from app.services import enrichment
 from app.utils.paths import safe_path_within
 from telegram_common import CONTROL_TOKEN_HEADER, control_token
 
@@ -267,17 +268,19 @@ PARSE_FAILED = "parse_failed"
 
 
 def parse_doc_media(path: str, *, db_path: str, allow_claude: bool = True,
-                    recording_probe=None) -> dict:
+                    recording_probe=None, chat_id=None, tid=None) -> dict:
     """Parse a Telegram document the way an upload is (doc-visuals C7): the parser, then the
     Claude table description for xlsx/csv, then the picture descriptions of a PDF/PPTX.
     Both extra steps degrade to the plain parse without a key; parse errors propagate.
     ``allow_claude`` and ``recording_probe`` go to the picture step (the one-off pass sets them
-    per record; live ingest keeps the defaults)."""
+    per record; live ingest keeps the defaults). ``chat_id`` / ``tid``: a chat filed under a private
+    direction or a private record keeps its tables and pictures away from Claude
+    (privacy-whole-1128)."""
     from app.services import document_ingest, document_parser
     parsed = document_parser.parse_document(path, filename=os.path.basename(path))
-    document_ingest.describe_tabular(parsed)
+    document_ingest.describe_tabular(parsed, db_path=db_path, chat_id=chat_id, tid=tid)
     document_ingest.describe_visuals(parsed, path, db_path=db_path, allow_claude=allow_claude,
-                                     recording_probe=recording_probe)
+                                     recording_probe=recording_probe, chat_id=chat_id, tid=tid)
     return parsed
 
 
@@ -327,7 +330,8 @@ def _parse_media(file_path: str, caption: str, kind: str, db_path: str | None = 
     try:
         if kind == "document" and db_path:
             parsed = parse_doc_media(file_path, db_path=db_path,
-                                     allow_claude=pictures_allow_claude(db_path, chat_id))
+                                     allow_claude=pictures_allow_claude(db_path, chat_id),
+                                     chat_id=chat_id)
         else:
             parsed = document_parser.parse_document(file_path, filename=os.path.basename(file_path))
         body = (parsed.get("text") or "").strip()      # OCR text is already masked (document_parser)
@@ -837,7 +841,10 @@ def tg_enable_chat(chat_id: int):
 def tg_chats_upsert():
     """Enable/disable a chat + bind a direction. Partial update: only the
     fields present in the body change. category_id=null → unbind the direction.
-    Written straight to the DB → the listener picks it up on the next refresh (≤30s)."""
+    Written straight to the DB → the listener picks it up on the next refresh (≤30s).
+
+    Only the web UI (the server-side per-boot token) may create or enable a chat here, or move it
+    out of a private direction. Any other caller goes through ``_chats_upsert_agent``."""
     data = request.get_json(silent=True) or {}
     if data.get("chat_id") is None:
         return jsonify({"success": False, "error": tr("telegram.err.chatIdRequired")}), 400
@@ -854,6 +861,8 @@ def tg_chats_upsert():
             return jsonify({"success": False, "error": tr("telegram.err.categoryIdNumber")}), 400
 
     db_path = _db_path()
+    if _non_ui():
+        return _chats_upsert_agent(db_path, chat_id, data, category_id)
     with _conn(db_path) as conn:
         cur = conn.execute(
             "SELECT * FROM tg_monitored_chats WHERE chat_id = ?", (chat_id,)
@@ -879,6 +888,48 @@ def tg_chats_upsert():
         )
         conn.commit()
     return jsonify({"success": True, "chat_id": chat_id, "enabled": enabled, "category_id": cat})
+
+
+def _identity_norm(value):
+    """Stored and sent chat identity compare after strip; None and "" are the same."""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _chats_upsert_agent(db_path: str, chat_id: int, data: dict, category_id):
+    """``POST /api/telegram/chats`` for a non-UI caller: no new chat and no enabling (that is
+    ``/enable`` behind the approval dialog) and no rename of title/username/chat_type (a value equal
+    to the stored one is accepted and ignored); the direction goes through ``telegram_chats`` with its
+    exposure check and journal, so a move out of a private direction is refused (fail closed)."""
+    from app.services import telegram_chats
+    with _conn(db_path) as conn:
+        cur = conn.execute("SELECT enabled, title, username, chat_type FROM tg_monitored_chats "
+                           "WHERE chat_id = ?", (chat_id,)).fetchone()
+    turns_on = "enabled" in data and bool(data["enabled"])
+    if cur is None or (turns_on and not cur["enabled"]):
+        return _chat_error("FORBIDDEN", "telegram.err.useEnable", 403)
+    # A rename could strip a stop word from the chat name and make a private chat public, so an
+    # agent may only repeat the stored identity; the check runs before any write.
+    for field in ("title", "username", "chat_type"):
+        if field not in data:
+            continue
+        if data[field] is not None and not isinstance(data[field], str):
+            return _chat_error("INVALID_ARGUMENT", "telegram.err.renameUiOnly", 400)
+        if _identity_norm(data[field]) != _identity_norm(cur[field]):
+            return _chat_error("FORBIDDEN", "telegram.err.renameUiOnly", 403)
+
+    def _run():
+        if "category_id" in data:
+            telegram_chats.set_category(db_path, chat_id, category_id, source="mcp", actor="unknown")
+        if "enabled" in data and not turns_on:
+            telegram_chats.set_enabled(db_path, chat_id, False, source="mcp", actor="unknown")
+        with _conn(db_path) as conn:
+            row = conn.execute("SELECT enabled, category_id FROM tg_monitored_chats WHERE chat_id = ?",
+                               (chat_id,)).fetchone()
+        return jsonify({"success": True, "chat_id": chat_id, "enabled": row["enabled"],
+                        "category_id": row["category_id"]})
+    return _chat_change(_run)
 
 
 @telegram_bp.route('/api/telegram/chats/<int(signed=True):chat_id>/tags', methods=['PUT'])
@@ -1154,8 +1205,15 @@ def tg_deleted():
             f"UPDATE transcriptions SET deleted_at = CURRENT_TIMESTAMP "
             f"WHERE tg_chat_id = ? AND tg_message_id IN ({ph}) AND deleted_at IS NULL",
             [chat_id] + [int(i) for i in ids])
-        conn.commit()
         marked = cur.rowcount
+        if marked:
+            # N24: entity rollups skip the trash; same transaction as the write (plan A7).
+            tids = [r["id"] for r in conn.execute(
+                f"SELECT id FROM transcriptions WHERE tg_chat_id = ? AND tg_message_id IN ({ph}) "
+                f"AND deleted_at IS NOT NULL",
+                [chat_id] + [int(i) for i in ids])]
+            enrichment.recompute_entities_for_transcriptions(conn, tids)
+        conn.commit()
     if marked:
         logger.info("[tg] deleted by the author: %d record(s) (chat=%s)", marked, chat_id)
     return jsonify({"success": True, "marked": marked})

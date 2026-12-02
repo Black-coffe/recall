@@ -38,6 +38,7 @@ from app.core import settings as _settings
 from app.core.i18n import tr
 from app.db.connection import get_db_connection
 from app.services import categories, embeddings, record_meta, reranker
+from app.services.comment_filters import live_target_clause
 
 
 logger = logging.getLogger(__name__)
@@ -500,7 +501,7 @@ def _comment_scope_sql(category_id, scope_tids: Optional[list[int]],
 def _comment_base_where(category_id, scope_tids, tags=None,
                         since=None, until=None) -> tuple[str, list]:
     """WHERE tail shared by the vector and lexical search of comments."""
-    sql = " AND c.deleted_at IS NULL"
+    sql = f" AND c.deleted_at IS NULL AND {live_target_clause('c')}"
     scope_sql, params = _comment_scope_sql(category_id, scope_tids, tags, since, until)
     return sql + scope_sql, params
 
@@ -584,7 +585,8 @@ def _hydrate_comments(db_path: str, keys: list[int]) -> dict[int, dict]:
             f"JOIN comments c ON c.id = cc.comment_id "
             f"LEFT JOIN transcriptions t ON c.target_type = 'transcription' AND t.id = c.target_id "
             f"LEFT JOIN audio_downloads a ON c.target_type = 'audio_download' AND a.id = c.target_id "
-            f"WHERE cc.id IN ({ph}) AND c.deleted_at IS NULL",
+            f"WHERE cc.id IN ({ph}) AND c.deleted_at IS NULL "
+            f"AND {live_target_clause('c')}",
             ids).fetchall()
     return {_cc_key(r["cc_id"]): r for r in rows}
 
@@ -1182,7 +1184,8 @@ def attach_comments(db_path: str, chunks: list[dict],
                 f"t.source_name AS tx_name "
                 f"FROM comments c "
                 f"LEFT JOIN transcriptions t ON t.id = c.target_id "
-                f"WHERE c.deleted_at IS NULL AND c.target_type = 'transcription' "
+                f"WHERE c.deleted_at IS NULL AND {live_target_clause('c')} "
+                f"AND c.target_type = 'transcription' "
                 f"AND c.target_id IN ({ph_t}) "
                 f"AND (c.pinned = 1 OR c.kind IN ({ph_k})) "
                 f"AND (c.source IS NOT 'mcp' OR c.confirmed_at IS NOT NULL) "
@@ -1259,7 +1262,7 @@ def attach_thread_context(db_path: str, chunks: list[dict],
     ids = list(thread_ids)
     with get_db_connection(db_path) as conn:
         rows = conn.execute(
-            f"SELECT tg_thread_id, tg_message_id, tg_date, tg_sender, transcript_text "
+            f"SELECT id, tg_thread_id, tg_message_id, tg_date, tg_sender, transcript_text "
             f"FROM transcriptions WHERE tg_thread_id IN ({','.join('?' * len(ids))}) "
             f"AND deleted_at IS NULL ORDER BY tg_thread_id, tg_date",
             ids).fetchall()
@@ -1305,6 +1308,7 @@ def attach_thread_context(db_path: str, chunks: list[dict],
             hit_row["tg_message_id"]: {
                 "tg_message_id": hit_row["tg_message_id"], "date": hit_row["tg_date"],
                 "sender": hit_row["tg_sender"], "text": hit_text, "is_hit": True,
+                "transcription_id": hit_row["id"],
             }
         }
         if hit_truncated:
@@ -1336,8 +1340,11 @@ def attach_thread_context(db_path: str, chunks: list[dict],
                     break
             text, truncated = _truncate_chars(raw, max(budget, 0))
             remaining -= len(text)
+            # The record id lets privacy.cloud_chunks drop a neighbour whose own record
+            # is private (N64b), not only one whose text has a stop word.
             msg = {"tg_message_id": m["tg_message_id"], "date": m["tg_date"],
-                   "sender": m["tg_sender"], "text": text, "is_hit": False}
+                   "sender": m["tg_sender"], "text": text, "is_hit": False,
+                   "transcription_id": m["id"]}
             if truncated:
                 msg["truncated"] = True
             included[m["tg_message_id"]] = msg

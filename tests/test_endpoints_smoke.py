@@ -20,14 +20,14 @@ import pytest
 def app_module():
     """Import app.py once per module — this is slow because of Whisper init.
 
+    Runs on the session test DB (RECALL_DB, tests/conftest.py): the import migrates that DB, never
+    the live archive.
+
     Name conflict: the app/ package shadows app.py. So we import via
     importlib.spec_from_file_location directly from the file path.
     """
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sys.path.insert(0, project_root)
-    db_path = os.path.join(project_root, "whisper_history.db")
-    if not os.path.exists(db_path):
-        pytest.skip(f"DB not found at {db_path}, smoke test skipped")
 
     import importlib.util
     app_py_path = os.path.join(project_root, "app.py")
@@ -35,7 +35,21 @@ def app_module():
     mod = importlib.util.module_from_spec(spec)
     sys.modules["whisper_app_module"] = mod
     spec.loader.exec_module(mod)
+    _seed_labelled_transcript(mod.app.config["DATABASE"])
     return mod
+
+
+def _seed_labelled_transcript(db_path):
+    """The test DB starts empty: one transcript with a direction, for the detail/category checks
+    that used to read the live archive."""
+    from app.db.connection import get_db_connection
+    with get_db_connection(db_path) as conn:
+        cid = conn.execute("SELECT id FROM categories ORDER BY id LIMIT 1").fetchone()[0]
+        conn.execute(
+            "INSERT INTO transcriptions (source_type, source_name, transcript_text, language, "
+            "segments, category_id) VALUES ('file', 'smoke-seed.mp3', 'smoke seed text', 'en', '[]', ?)",
+            (cid,))
+        conn.commit()
 
 
 @pytest.fixture(scope="module")

@@ -142,6 +142,10 @@
     router.start = function () {
         render(location.pathname + location.search);
     };
+    // Re-render the current route in place (the shell's "data changed - refresh" chip).
+    router.reload = function () {
+        render(location.pathname + location.search);
+    };
 
     R.router = router;
 

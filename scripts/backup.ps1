@@ -4,7 +4,8 @@
 # What it does:
 #   1) Makes a consistent snapshot of the SQLite DB (VACUUM INTO -> a separate file).
 #   2) restic backup of all relevant paths (recordings, uploads, db_backups,
-#      .env, meeting_archive) to gdrive:WhisperBackup/restic.
+#      documents, telegram_media, telegram.session, .env, meeting_archive)
+#      to gdrive:WhisperBackup/restic.
 #   3) restic forget --keep-weekly 8 --keep-monthly 12 --prune (rotation).
 #   4) Writes a log to logs\backup-YYYYMMDD.log.
 #
@@ -130,12 +131,6 @@ try {
             throw ".venv\Scripts\python.exe not found; cannot do VACUUM"
         }
         Log "DB snapshot size: $([math]::Round((Get-Item $DbSnap).Length/1MB,1)) MB"
-
-        # Clean old DB snapshots (>3); restic keeps the history itself.
-        Get-ChildItem $DbBackupDir -Filter 'whisper_history-*.db' |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -Skip 3 |
-            ForEach-Object { Log "Cleanup old DB snap: $($_.Name)"; Remove-Item $_.FullName -Force }
     } else {
         Log "WARN: $LiveDb does not exist, skipping VACUUM"
     }
@@ -145,6 +140,9 @@ try {
         "$ProjectRoot\recordings",
         "$ProjectRoot\uploads",
         "$ProjectRoot\db_backups",
+        "$ProjectRoot\documents",
+        "$ProjectRoot\telegram_media",
+        "$ProjectRoot\telegram.session",
         "$ProjectRoot\.env",
         'E:\Projects\WORK\meeting_archive'
     ) | Where-Object { Test-Path $_ }
@@ -169,6 +167,13 @@ try {
         if ($errLines) { $errLines | Select-Object -Last 10 | ForEach-Object { Log "[stderr] $_" } }
     }
     if ($proc.ExitCode -ne 0) { throw "restic backup exited with code $($proc.ExitCode)" }
+
+    # Clean old local DB snapshots only AFTER restic has them offsite, and with the
+    # same retention as backup_db.ps1 (30), so the weekly run does not trim the daily ones.
+    Get-ChildItem $DbBackupDir -Filter 'whisper_history-*.db' |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip 30 |
+        ForEach-Object { Log "Cleanup old DB snap: $($_.Name)"; Remove-Item $_.FullName -Force }
 
     # 4a) Remove stale locks (from interrupted earlier runs). Without this
     #     forget+prune fails with exit 11 "repo already locked".

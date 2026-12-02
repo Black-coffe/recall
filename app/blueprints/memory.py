@@ -865,6 +865,16 @@ def search():
                            explain=_parse_explain(request.args.get('explain')),
                            variants=_parse_variants(request.args.getlist('alt')),
                            exclude_chunk_ids=exclude)
+    if not _is_ui():
+        # privacy-whole-1128: for a non-UI reader (MCP) a private record does not exist - its
+        # chunks and attached comments are dropped; a failed check gives out nothing.
+        from app.services import privacy
+        try:
+            res["chunks"], hidden = privacy.cloud_chunks(current_app.config['DATABASE'],
+                                                         res.get("chunks") or [])
+        except privacy.PrivacyError:
+            logger.warning("[memory] search: privacy not verified - no chunks for a non-UI caller")
+            res["chunks"], res["privacy_check_failed"] = [], True
     return jsonify({"success": True, **res})
 
 

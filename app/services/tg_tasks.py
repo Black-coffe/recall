@@ -43,11 +43,12 @@ import logging
 import os
 import re
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from app.db.connection import get_db_connection
-from app.services import commitments, task_proposals
+from app.services import commitments, privacy, task_proposals
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +133,7 @@ def thread_messages(conn, thread_id: int, *, limit: int = TRIAGE_MAX_MSGS) -> li
 def _thread_head(conn, thread_id: int) -> Optional[dict]:
     row = conn.execute(
         "SELECT th.id, th.label, th.chat_id, th.msg_count, th.triage, th.triage_msgs, "
-        "th.tasks_at, (SELECT tg_chat_title FROM transcriptions "
+        "th.tasks_at, th.last_date, (SELECT tg_chat_title FROM transcriptions "
         "  WHERE tg_chat_id = th.chat_id AND tg_chat_title IS NOT NULL LIMIT 1) AS chat_title "
         "FROM tg_threads th WHERE th.id = ?",
         (thread_id,),
@@ -174,7 +175,8 @@ def triage_candidates(db_path: str, *, chat_id: Optional[int] = None,
         return [r["id"] for r in conn.execute(sql, params).fetchall()]
 
 
-def triage_thread(db_path: str, thread_id: int, *, model: Optional[str] = None) -> dict:
+def triage_thread(db_path: str, thread_id: int, *, model: Optional[str] = None,
+                  keep_alive: Optional[str] = None) -> dict:
     """A verdict for one thread. Returns {'thread_id','verdict','evidence'}."""
     from app.services import local_llm
 
@@ -185,15 +187,23 @@ def triage_thread(db_path: str, thread_id: int, *, model: Optional[str] = None) 
         messages = thread_messages(conn, thread_id)
 
     text = _triage_text(messages)
-    if not text.strip():
-        return {"thread_id": thread_id, "status": "empty"}
-
     used = model or TRIAGE_MODEL
+    if not text.strip():
+        # Nothing to read means no commitment: a `none` verdict with the watermark, so an
+        # empty thread leaves the queue instead of taking a batch slot on every run.
+        with get_db_connection(db_path) as conn:
+            conn.execute("UPDATE tg_threads SET triage = ?, triage_at = CURRENT_TIMESTAMP, "
+                         "triage_model = ?, triage_msgs = msg_count WHERE id = ?",
+                         (VERDICT_NO, used, thread_id))
+            conn.commit()
+        return {"thread_id": thread_id, "status": "ok", "verdict": VERDICT_NO,
+                "evidence": "", "empty": True}
+
     try:
         data = local_llm.generate_json(
             f"Фрагмент переписки (нитка «{head.get('label') or '?'}»):\n\n{text}",
             schema=_TRIAGE_SCHEMA, system=_TRIAGE_SYSTEM, model=used,
-            max_tokens=200, timeout=TRIAGE_TIMEOUT,
+            max_tokens=200, timeout=TRIAGE_TIMEOUT, keep_alive=keep_alive,
         )["data"]
     except Exception as e:
         # Soft degradation: one thread without a verdict does not fail the pass. We do NOT
@@ -222,7 +232,11 @@ def triage_thread(db_path: str, thread_id: int, *, model: Optional[str] = None) 
 def triage_all(db_path: str, *, dry_run: bool = True, chat_id: Optional[int] = None,
                force: bool = False, limit: Optional[int] = None,
                model: Optional[str] = None,
-               progress_cb: Optional[Any] = None) -> dict:
+               progress_cb: Optional[Any] = None,
+               should_stop: Optional[Callable[[], bool]] = None,
+               keep_alive: Optional[str] = None) -> dict:
+    """Triage the candidates. ``should_stop`` is asked before each thread (the scheduler's
+    busy gate); ``keep_alive`` goes to the local model (the scheduler sends "0")."""
     ids = triage_candidates(db_path, chat_id=chat_id, force=force, limit=limit)
     if dry_run:
         return {"dry_run": True, "candidates": len(ids)}
@@ -237,9 +251,12 @@ def triage_all(db_path: str, *, dry_run: bool = True, chat_id: Optional[int] = N
 
     stat = {"triaged": 0, "commitment": 0, "none": 0, "failed": 0, "candidates": len(ids)}
     for i, tid in enumerate(ids, 1):
-        res = triage_thread(db_path, tid, model=model)
+        if should_stop is not None and should_stop():
+            break
+        res = triage_thread(db_path, tid, model=model, keep_alive=keep_alive)
         if res.get("status") != "ok":
             stat["failed"] += 1
+            stat["last_error"] = res.get("error") or res.get("status")
         else:
             stat["triaged"] += 1
             stat["commitment" if res["verdict"] == VERDICT_YES else "none"] += 1
@@ -253,19 +270,37 @@ def triage_all(db_path: str, *, dry_run: bool = True, chat_id: Optional[int] = N
 # ============================================================
 
 def extract_candidates(db_path: str, *, chat_id: Optional[int] = None,
-                       force: bool = False, limit: Optional[int] = None) -> list[int]:
-    """Threads with a «has commitment» verdict whose tasks have not yet been counted."""
+                       force: bool = False, limit: Optional[int] = None,
+                       exclude: Iterable[int] = ()) -> list[int]:
+    """Threads with a «has commitment» verdict whose tasks have not yet been counted,
+    newest activity first. ``exclude`` (threads the scheduler backs off) is dropped before
+    ``limit`` applies, so a backed-off thread never takes a batch slot."""
+    skip = set(exclude)
     sql = f"SELECT id FROM tg_threads WHERE triage = '{VERDICT_YES}' AND (? OR tasks_at IS NULL)"
     params: list = [1 if force else 0]
     if chat_id is not None:
         sql += " AND chat_id = ?"
         params.append(chat_id)
     sql += " ORDER BY last_date DESC, id DESC"
-    if limit:
+    if limit and not skip:
         sql += " LIMIT ?"
         params.append(limit)
     with get_db_connection(db_path) as conn:
-        return [r["id"] for r in conn.execute(sql, params).fetchall()]
+        ids = [r["id"] for r in conn.execute(sql, params).fetchall()]
+    if skip:
+        ids = [i for i in ids if i not in skip]
+        if limit:
+            ids = ids[:limit]
+    return ids
+
+
+def call_cost_usd(res: dict) -> float:
+    """Estimated $ of one extraction call from its token usage (``extract_chat_tasks``
+    reports tokens, not money): pricing table rates, cache writes at 1.25x input."""
+    from app.services import pricing
+    tokens_in = (res.get("input_tokens") or 0) + 1.25 * (res.get("cache_creation_tokens") or 0)
+    return pricing.estimate_cost(res.get("model") or "", tokens_in, res.get("output_tokens") or 0,
+                                 cache_read=res.get("cache_read_tokens") or 0)
 
 
 def _tasks_payload(messages: list) -> list[dict]:
@@ -284,8 +319,12 @@ def _tasks_payload(messages: list) -> list[dict]:
 
 
 def extract_thread(db_path: str, thread_id: int, *, model: Optional[str] = None,
-                   effort: str = TASKS_EFFORT) -> dict:
-    """Extract tasks from one thread and write them to `action_items`."""
+                   effort: str = TASKS_EFFORT, now: Optional[datetime] = None) -> dict:
+    """Extract tasks from one thread and write them to `action_items`.
+
+    A thread whose last message is older than `commitments.BACKLOG_DAYS` (counted from
+    ``now``) gives `backlog = 1` tasks (tg-passes-pulse-1128 S4): they never expire on their
+    own and do not crowd the daily deck; a new message in the thread clears the mark."""
     from app.services import text_polishing
 
     with get_db_connection(db_path) as conn:
@@ -293,6 +332,17 @@ def extract_thread(db_path: str, thread_id: int, *, model: Optional[str] = None,
         if not head:
             return {"thread_id": thread_id, "status": "not_found"}
         messages = thread_messages(conn, thread_id, limit=TRIAGE_MAX_MSGS)
+        # privacy-whole-1128: private messages (a chat in a private direction, a stop word)
+        # never reach Claude; a thread left with none of its own is "private" and keeps no
+        # `tasks_at`, so a chat moved out of the direction is picked up next time. Fail closed.
+        try:
+            private = privacy.private_records_conn(conn, [m["id"] for m in messages])
+            title_private = privacy.has_stop_word(head.get("chat_title")) or                 privacy.has_stop_word(head.get("label"))
+        except privacy.PrivacyError:
+            return {"thread_id": thread_id, "status": "privacy_unverified"}
+    if messages and (title_private or len(private) == len(messages)):
+        return {"thread_id": thread_id, "status": "private"}
+    messages = [m for m in messages if m["id"] not in private]
 
     payload = _tasks_payload(messages)
     if not payload:
@@ -317,6 +367,9 @@ def extract_thread(db_path: str, thread_id: int, *, model: Optional[str] = None,
     # where the conversation is now, not where it started.
     fallback_id = messages[-1]["id"] if messages else None
     date_by_id = {m["id"]: str(m["tg_date"] or "")[:10] for m in messages}
+    last = head.get("last_date") or (str(messages[-1]["tg_date"] or "") if messages else "")
+    cutoff = ((now or datetime.now()) - timedelta(days=commitments.BACKLOG_DAYS)).date().isoformat()
+    backlog = 1 if last and str(last)[:10] < cutoff else 0
 
     saved = 0
     with get_db_connection(db_path) as conn:
@@ -363,10 +416,10 @@ def extract_thread(db_path: str, thread_id: int, *, model: Optional[str] = None,
             c.execute(
                 "INSERT INTO action_items (transcription_id, task, owner_name, "
                 "due, due_date, due_precision, status, source, text_key, for_whom, "
-                "confidence, importance) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?)",
+                "confidence, importance, backlog) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?)",
                 (tx_id, task, owner, raw_due, due_date, due_prec, SOURCE,
-                 key, t["for_whom"], t["confidence"], t["importance"]))
+                 key, t["for_whom"], t["confidence"], t["importance"], backlog))
             saved += 1
 
         c.execute("UPDATE tg_threads SET tasks_at = CURRENT_TIMESTAMP, tasks_model = ? "
@@ -377,7 +430,8 @@ def extract_thread(db_path: str, thread_id: int, *, model: Optional[str] = None,
                 "dropped_low_confidence=%d (in=%d out=%d)", thread_id, saved, skipped_decided,
                 dropped["third_party"], dropped["low_confidence"],
                 res.get("input_tokens", 0), res.get("output_tokens", 0))
-    return {"thread_id": thread_id, "status": "ok", "tasks": saved,
+    return {"thread_id": thread_id, "status": "ok", "tasks": saved, "backlog": bool(backlog),
+            "cost_usd": call_cost_usd(res), "cost_is_estimate": True,
             "input_tokens": res.get("input_tokens", 0),
             "output_tokens": res.get("output_tokens", 0),
             "skipped_decided": skipped_decided,
@@ -388,8 +442,15 @@ def extract_thread(db_path: str, thread_id: int, *, model: Optional[str] = None,
 def extract_all(db_path: str, *, dry_run: bool = True, chat_id: Optional[int] = None,
                 force: bool = False, limit: Optional[int] = None,
                 model: Optional[str] = None, effort: str = TASKS_EFFORT,
-                progress_cb: Optional[Any] = None) -> dict:
-    ids = extract_candidates(db_path, chat_id=chat_id, force=force, limit=limit)
+                progress_cb: Optional[Any] = None,
+                should_stop: Optional[Callable[[], bool]] = None,
+                exclude: Iterable[int] = (),
+                on_result: Optional[Callable[[int, dict], None]] = None) -> dict:
+    """Extract tasks over the candidates. ``should_stop`` is asked before each thread (the
+    scheduler's busy gate and budget); ``on_result(thread_id, result)`` follows each thread,
+    so the scheduler books the cost and backs off failed threads; ``exclude`` skips threads."""
+    ids = extract_candidates(db_path, chat_id=chat_id, force=force, limit=limit,
+                             exclude=exclude)
     if dry_run:
         return {"dry_run": True, "candidates": len(ids)}
 
@@ -398,12 +459,20 @@ def extract_all(db_path: str, *, dry_run: bool = True, chat_id: Optional[int] = 
         logger.warning("[tg_tasks] extraction skipped: no ANTHROPIC_API_KEY")
         return {"skipped": True, "reason": "no_api_key", "candidates": len(ids)}
 
-    stat = {"threads": 0, "tasks": 0, "failed": 0, "candidates": len(ids),
-            "input_tokens": 0, "output_tokens": 0}
+    stat = {"threads": 0, "tasks": 0, "failed": 0, "private": 0, "candidates": len(ids),
+            "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
     for i, tid in enumerate(ids, 1):
+        if should_stop is not None and should_stop():
+            break
         res = extract_thread(db_path, tid, model=model, effort=effort)
-        if res.get("status") != "ok":
+        stat["cost_usd"] += res.get("cost_usd") or 0.0
+        if on_result is not None:
+            on_result(tid, res)
+        if res.get("status") == "private":
+            stat["private"] += 1
+        elif res.get("status") != "ok":
             stat["failed"] += 1
+            stat["last_error"] = res.get("error") or res.get("status")
         else:
             stat["threads"] += 1
             stat["tasks"] += res.get("tasks", 0)
@@ -451,6 +520,18 @@ def _print(res: Any) -> int:
     return 0
 
 
+def _journaled(db_path: str, name: str, fn, done) -> int:
+    """Run a CLI pass under the scheduler's journal (app/services/passes.py), so the pulse
+    sees manual runs and the two never run the same pass at once."""
+    from app.services import passes
+    ran, res = passes.run_cli(db_path, name, fn, done=done)
+    sys.stderr.write("\n")
+    if not ran:
+        print(json.dumps({"error": f"pass {name} is already running"}))
+        return 1
+    return _print(res)
+
+
 def main(argv: Optional[list] = None) -> int:
     try:
         from dotenv import load_dotenv
@@ -490,17 +571,21 @@ def main(argv: Optional[list] = None) -> int:
         sys.stderr.flush()
 
     if args.command == "triage":
-        res = triage_all(args.db, dry_run=args.dry_run, chat_id=args.chat,
-                         force=args.force, limit=args.limit, model=args.model,
-                         progress_cb=None if args.dry_run else _tick)
-        sys.stderr.write("\n")
-        return _print(res)
+        def _triage():
+            return triage_all(args.db, dry_run=args.dry_run, chat_id=args.chat,
+                              force=args.force, limit=args.limit, model=args.model,
+                              progress_cb=None if args.dry_run else _tick)
+        if args.dry_run:
+            return _print(_triage())
+        return _journaled(args.db, "triage", _triage, lambda r: r.get("triaged", 0))
     if args.command == "extract":
-        res = extract_all(args.db, dry_run=args.dry_run, chat_id=args.chat,
-                          force=args.force, limit=args.limit, model=args.model,
-                          effort=args.effort, progress_cb=None if args.dry_run else _tick)
-        sys.stderr.write("\n")
-        return _print(res)
+        def _extract():
+            return extract_all(args.db, dry_run=args.dry_run, chat_id=args.chat,
+                               force=args.force, limit=args.limit, model=args.model,
+                               effort=args.effort, progress_cb=None if args.dry_run else _tick)
+        if args.dry_run:
+            return _print(_extract())
+        return _journaled(args.db, "extract", _extract, lambda r: r.get("threads", 0))
     return _print(stats(args.db))
 
 

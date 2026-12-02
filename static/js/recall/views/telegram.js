@@ -25,10 +25,12 @@
     let query = null;      // parseQuery(...) or null when the search is empty
     let live = false;      // the list came from the live listener (not from the DB)
     let cats = null;
+    let curCtx = null, savedKey = null;   // for refresh(): the mounted ctx and the saved chats shown
 
     async function render(ctx) {
         cats = await UI.loadCategories();
         dialogs = []; filter = 'all'; query = null; live = false;
+        curCtx = ctx; savedKey = null;
         ctx.mount.innerHTML = `
             <div class="rc-pagehead">
                 <div class="rc-eyebrow"><i class="fa-brands fa-telegram" style="color:var(--rc-src-telegram)"></i> ${R.t('telegram.eyebrow')}</div>
@@ -85,20 +87,57 @@
             catch (_) { /* listener busy/offline mid-call */ }
         }
         let saved = {};
-        try { const cd = await R.api.get('/api/telegram/chats'); for (const c of (cd.chats || [])) saved[c.chat_id] = c; }
+        try {
+            const cd = await R.api.get('/api/telegram/chats');
+            for (const c of (cd.chats || [])) saved[c.chat_id] = c;
+            savedKey = chatsKey(cd.chats || []);
+        }
         catch (_) {}
 
         if (dl === null) {
-            dialogs = Object.values(saved).map(c => ({
-                id: c.chat_id, title: c.title, type: c.chat_type,
-                username: c.username, monitored: !!c.enabled, category_id: c.category_id,
-            }));
+            dialogs = offlineDialogs(saved);
         } else {
-            for (const d of dl) { const s = saved[d.id]; if (s) { d.category_id = s.category_id; d.monitored = !!s.enabled; } }
+            mergeSaved(dl, saved);
             dialogs = dl;
         }
         live = dl !== null;
         if (!ctx.isCurrent()) return;
+        paintList(ctx);
+    }
+
+    function offlineDialogs(saved) {
+        return Object.values(saved).map(c => ({
+            id: c.chat_id, title: c.title, type: c.chat_type,
+            username: c.username, monitored: !!c.enabled, category_id: c.category_id,
+        }));
+    }
+    function mergeSaved(list, saved) {
+        for (const d of list) { const s = saved[d.id]; if (s) { d.category_id = s.category_id; d.monitored = !!s.enabled; } }
+    }
+    function chatsKey(chats) {
+        return JSON.stringify([chats, (R.state.categories || {}).list || []]);
+    }
+
+    // The archive changed (shell data watch): re-read the saved chats (DB) and the categories
+    // and repaint the list. The live listener's dialog list is not re-asked: that call goes
+    // to Telegram, and the archive change does not alter the account's dialogs.
+    async function refresh() {
+        const ctx = curCtx;
+        if (!ctx || !ctx.isCurrent()) return;
+        let cd = null;
+        try { cd = await R.api.get('/api/telegram/chats', { retries: 0 }); }
+        catch (err) { console.warn('[telegram] refresh failed:', err && err.message); return; }
+        if (!ctx.isCurrent()) return;
+        const chats = (cd && cd.chats) || [];
+        const key = chatsKey(chats);
+        if (key === savedKey) return;
+        savedKey = key;
+        cats = R.state.categories || await UI.loadCategories();
+        if (!ctx.isCurrent()) return;
+        const saved = {};
+        for (const c of chats) saved[c.chat_id] = c;
+        if (live) mergeSaved(dialogs, saved);
+        else dialogs = offlineDialogs(saved);
         paintList(ctx);
     }
 
@@ -432,5 +471,5 @@
         });
     }
 
-    R.views.telegram = { render, destroy() { dialogs = []; filter = 'all'; query = null; live = false; } };
+    R.views.telegram = { render, refresh, destroy() { dialogs = []; filter = 'all'; query = null; live = false; curCtx = null; savedKey = null; } };
 })();

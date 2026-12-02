@@ -3,8 +3,11 @@
 A recording stopped from anywhere but its own Stop button (the Windows notification, MCP, the K2
 autostop, another tab) used to end up in the library untranscribed, untitled and unfiled. Now
 finalize schedules a deadline (``RECORDING_AUTOSAVE_SEC`` after it). The save screen shows a
-countdown to it; editing holds it, ``/save`` and ``/discard`` cancel it. When it fires and nobody
-took the recording, the server runs the same HTTP write path the save screen runs:
+countdown to it; editing holds it, ``/discard`` and a ``/save`` without transcription cancel it.
+A ``/save`` that asks for a transcript only holds it (recording-save-cache-1202): the tab starts
+the transcription, and the job skips a recording whose transcription is running or done, so a tab
+that died or a failed ``/api/transcribe`` no longer leaves the call untranscribed. When it fires
+and nobody transcribed the recording, the server runs the same HTTP write path the save screen runs:
 
 1. ``POST /api/transcribe`` source_type=library (model/language from settings);
 2. a title from ``POST /api/history/<id>/suggest-meta`` -> ``PATCH /api/history/<id>``, only when
@@ -285,8 +288,11 @@ class AutosaveJob:
             form['title'] = name
         if (typed.get('description') or '').strip():
             form['description'] = typed['description'].strip()
-        if typed.get('category_id'):
-            form['category_id'] = str(typed['category_id'])
+        # The save screen's pick, else the one /save (or the copilot) put on the library row.
+        category_id = typed.get('category_id') or (
+            row['category_id'] if 'category_id' in row.keys() else None)
+        if category_id:
+            form['category_id'] = str(category_id)
         status, res = self.http('POST', f'{self.base}/api/transcribe', timeout=4 * 3600, form=form)
         tid = res.get('transcription_id') if status == 200 else None
         if not tid:

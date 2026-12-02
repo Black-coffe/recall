@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 system_bp = Blueprint('system', __name__)
 
 # Shared with /api/health — one version for the whole blueprint (T8.1).
-APP_VERSION = "4.48.0"
+APP_VERSION = "4.51.0"
 
 
 @system_bp.route('/', defaults={'_path': ''}, methods=['GET'])
@@ -286,6 +286,28 @@ def diagnostic_package_file():
         return jsonify({"success": False, "error": tr("core.system.diagnostic_write_failed"),
                         "error_code": "INTERNAL_ERROR"}), 500
     return jsonify({"success": True, **written})
+
+
+@system_bp.route('/api/data-version', methods=['GET'])
+def data_version():
+    """Archive change counter (recording-save-cache-1202 S4).
+
+    `data_generation.gen` is bumped by SQLite triggers on the archive tables, so writes from
+    app.py, the Telegram listener and the MCP server all move it. The page polls this and
+    refreshes its caches on a change. Read-only open: never creates the DB file.
+    """
+    db_path = current_app.config.get('DATABASE')
+    try:
+        uri = pathlib.Path(db_path).absolute().as_uri() + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=2)
+        try:
+            row = conn.execute('SELECT gen FROM data_generation WHERE id = 1').fetchone()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"/api/data-version: read failed: {e}")
+        return jsonify({"success": False, "error": tr("core.system.data_version_failed")}), 500
+    return jsonify({"version": int(row[0]) if row else 0})
 
 
 @system_bp.route('/api/system_stats', methods=['GET'])

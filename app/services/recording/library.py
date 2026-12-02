@@ -110,8 +110,9 @@ def register_recording(
         manifest: the read session manifest (must have ``final_mp3_path``).
         name: explicit name. If empty — ``manifest.name`` is used →
             ``auto_name`` → fallback ``Запис <sid[:8]>``.
-        category_id: explicit direction. If None — taken from the recording's
-            copilot session (``copilot_sessions.category_id``).
+        category_id: explicit direction (the save screen's pick); it replaces the one already on
+            the row. If None — taken from the recording's copilot session
+            (``copilot_sessions.category_id``) and only back-fills an empty row.
 
     Returns:
         ``{download_id, name, created, file_path, duration_sec, file_size,
@@ -161,6 +162,7 @@ def register_recording(
 
     with get_db_connection(db_path) as conn:
         c = conn.cursor()
+        explicit_category = category_id is not None
         if category_id is None:
             category_id = _lookup_category(conn, session_id)
 
@@ -226,7 +228,8 @@ def register_recording(
             if manifest_description is not None and existing_description != manifest_description:
                 sets.append('description = ?'); vals.append(manifest_description)
             existing_cat = existing['category_id'] if 'category_id' in existing.keys() else None
-            if category_id is not None and existing_cat is None:
+            if category_id is not None and (existing_cat is None
+                                            or (explicit_category and existing_cat != category_id)):
                 sets.append('category_id = ?'); vals.append(category_id)
                 existing_cat = category_id
             existing_has_video = existing['has_video'] if 'has_video' in existing.keys() else None

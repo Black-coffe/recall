@@ -122,6 +122,26 @@ def test_triage_failure_leaves_thread_a_candidate(db, monkeypatch):
     assert tg_tasks.triage_candidates(db) == [1]
 
 
+def test_empty_thread_gets_a_none_verdict_and_leaves_the_queue(db, monkeypatch):
+    """A thread with no text has nothing to triage: it is answered `none` without the
+    model, so it never keeps a batch slot forever (review round 1)."""
+    from app.services import local_llm
+
+    def _never(*a, **k):
+        raise AssertionError("the model is not asked about an empty thread")
+
+    monkeypatch.setattr(local_llm, "generate_json", _never)
+    _seed(db, messages=[("Адам", ""), ("Юля", "   ")])
+    res = tg_tasks.triage_thread(db, 1)
+    assert (res["status"], res["verdict"]) == ("ok", tg_tasks.VERDICT_NO)
+    conn = sqlite3.connect(db)
+    row = conn.execute("SELECT triage, triage_msgs, msg_count FROM tg_threads "
+                       "WHERE id = 1").fetchone()
+    conn.close()
+    assert row == (tg_tasks.VERDICT_NO, 2, 2)
+    assert tg_tasks.triage_candidates(db) == []
+
+
 def test_triage_all_degrades_without_ollama(db, monkeypatch):
     from app.services import local_llm
 
@@ -300,3 +320,58 @@ def test_stats_counts_pipeline(db, monkeypatch):
     assert st["threads"] == 1 and st["triaged"] == 1 and st["commitment"] == 1
     assert st["extracted"] == 1 and st["stale_triage"] == 0
     assert st["tasks"]["total"] == 1 and st["tasks"]["with_owner"] == 1
+
+
+# ============================================================
+# Backlog (tg-passes-pulse-1128 S4)
+# ============================================================
+
+def _set_last_date(path, thread_id, when):
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE tg_threads SET last_date = ? WHERE id = ?",
+                 (when.isoformat(timespec="seconds"), thread_id))
+    conn.commit()
+    conn.close()
+
+
+def test_task_from_a_stale_thread_is_marked_backlog(db, monkeypatch):
+    from datetime import datetime, timedelta
+    now = datetime(2026, 11, 28, 12, 0)
+    _seed(db, thread_id=1, messages=[("Юля", "зроблю кошторис")])
+    _seed(db, thread_id=2, label="Свіже", messages=[("Адам", "надішлю рахунок")])
+    _set_last_date(db, 1, now - timedelta(days=20))
+    _set_last_date(db, 2, now - timedelta(days=2))
+    _fake_claude(monkeypatch, [{"task": "Зробити", "owner": "Юля", "msg": 1}])
+    tg_tasks.extract_thread(db, 1, now=now)
+    tg_tasks.extract_thread(db, 2, now=now)
+    by_tx = {i["transcription_id"]: i["backlog"] for i in _items(db)}
+    conn = sqlite3.connect(db)
+    tx = dict(conn.execute("SELECT tg_thread_id, id FROM transcriptions").fetchall())
+    conn.close()
+    assert by_tx[tx[1]] == 1, "the thread was silent for 20 days"
+    assert by_tx[tx[2]] == 0, "the thread spoke 2 days ago"
+
+
+def test_new_message_in_the_thread_clears_backlog(db, monkeypatch):
+    from datetime import datetime, timedelta
+    from app.services import tg_threads
+    ids = _seed(db, messages=[("Юля", "зроблю кошторис")])
+    _set_last_date(db, 1, datetime.now() - timedelta(days=20))
+    _fake_claude(monkeypatch, [{"task": "Зробити", "owner": "Юля", "msg": 1}])
+    tg_tasks.extract_thread(db, 1)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE action_items SET first_shown_at = '2026-10-01T09:00:00'")
+    parent = conn.execute("SELECT tg_message_id FROM transcriptions WHERE id = ?",
+                          (ids[0],)).fetchone()[0]
+    new_id = conn.execute(
+        "INSERT INTO transcriptions (source_type, source_name, transcript_text, tg_chat_id, "
+        "tg_chat_title, tg_message_id, tg_reply_to, tg_date, tg_sender) "
+        "VALUES ('telegram', '[TG] ну що?', 'ну що?', -100, 'Робочий чат', 900, ?, ?, 'Адам')",
+        (parent, datetime.now().isoformat(timespec="seconds"))).lastrowid
+    conn.commit()
+    conn.close()
+    assert [i["backlog"] for i in _items(db)] == [1]
+    assert tg_threads.assign_incoming(db, new_id) == 1
+    item = _items(db)[0]
+    assert item["backlog"] == 0, "a new message moves the task into the normal queue"
+    assert item["first_shown_at"] is None, "its 3-day window starts again from the next show"

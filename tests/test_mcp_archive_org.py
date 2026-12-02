@@ -171,7 +171,7 @@ def test_transcript_actions(api):
     assert m.transcript("edit_meta", 5)["error_code"] == "INVALID_ARGUMENT"
 
 
-def test_suggest_meta_is_a_read(api):
+def test_suggest_meta_is_a_read(api, db):
     calls, _ = api
     m.transcript_suggest_meta(5)
     assert calls[0][:2] == ("POST", "/api/history/5/suggest-meta")

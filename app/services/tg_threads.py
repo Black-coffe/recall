@@ -51,7 +51,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -291,7 +291,8 @@ def _build_prompt(chat_title: str, batch: list, candidates: list[dict]) -> str:
 
 
 def split_batch(chat_title: str, batch: list, candidates: list[dict],
-                model: Optional[str] = None) -> Optional[list[dict]]:
+                model: Optional[str] = None,
+                keep_alive: Optional[str] = None) -> Optional[list[dict]]:
     """Hand a batch to the model and return [{"msgs":[idx…], "label":…,
     "continues": thread_id|None}] in 1-based batch indices.
 
@@ -303,7 +304,8 @@ def split_batch(chat_title: str, batch: list, candidates: list[dict],
     valid_ids = {c["id"] for c in candidates}
     try:
         resp = local_llm.generate_json(prompt, schema=_SCHEMA, system=_SYSTEM,
-                                       max_tokens=800, model=model or THREAD_MODEL)
+                                       max_tokens=800, model=model or THREAD_MODEL,
+                                       keep_alive=keep_alive)
     except Exception as exc:
         logger.warning("[tg_threads] local model did not respond (%s) — "
                        "the burst stays a single thread", exc)
@@ -390,6 +392,21 @@ def _attach(conn, thread_id: int, messages: list, src: str) -> None:
     _refresh_thread(conn, thread_id)
 
 
+def _clear_backlog(conn, thread_id: int, last_date: Optional[str]) -> None:
+    """A thread that spoke within `BACKLOG_DAYS` moves its backlog proposals into the normal
+    queue (tg-passes-pulse-1128 S4). `first_shown_at` is reset too, so the 3-day window of
+    a task shown back when it was backlog starts again from its next show. A batch of old
+    messages settled into an old thread keeps it stale and clears nothing."""
+    from app.services.commitments import BACKLOG_DAYS
+    cutoff = (datetime.now() - timedelta(days=BACKLOG_DAYS)).date().isoformat()
+    if not last_date or str(last_date)[:10] < cutoff:
+        return
+    conn.execute(
+        "UPDATE action_items SET backlog = 0, first_shown_at = NULL "
+        "WHERE backlog = 1 AND status = 'proposed' AND transcription_id IN "
+        "(SELECT id FROM transcriptions WHERE tg_thread_id = ?)", (thread_id,))
+
+
 def _refresh_thread(conn, thread_id: int) -> None:
     """Recompute centroid / msg_count / date bounds from the thread's actual composition.
 
@@ -419,6 +436,7 @@ def _refresh_thread(conn, thread_id: int) -> None:
         "centroid = COALESCE(?, centroid) WHERE id = ?",
         (len(rows), dates[0] if dates else None, dates[-1] if dates else None,
          centroid_blob, thread_id))
+    _clear_backlog(conn, thread_id, dates[-1] if dates else None)
     # Closing by volume. A thread that reached the ceiling is no longer continued —
     # the next conversation goes into a separate thread (with its own name) and is not stuck
     # onto this one. Silence closes a thread separately, in close_idle_threads.
@@ -457,73 +475,91 @@ def _reply_parent_thread(conn, msg) -> Optional[int]:
     return row["tg_thread_id"] if row else None
 
 
-def assign_burst(conn, chat_id: int, chat_title: str, burst: list, *,
-                 model: Optional[str] = None, use_llm: bool = True) -> dict:
-    """Distribute one burst across threads. Returns a summary for the report."""
+def _plan_batch(conn, chat_id: int, chat_title: str, batch: list, *,
+                model: Optional[str] = None, use_llm: bool = True,
+                keep_alive: Optional[str] = None) -> tuple[list[dict], str]:
+    """Read and ask: the groups of one batch and their provenance. Writes nothing, so a
+    caller that has not written yet holds no lock while the model answers."""
+    centroid = _burst_centroid(conn, batch)
+    before = min((m["tg_date"] for m in batch if m["tg_date"]), default=None)
+    candidates = _candidate_threads(conn, chat_id, before, centroid)
+
+    groups = (split_batch(chat_title, batch, candidates, model=model,
+                          keep_alive=keep_alive) if use_llm else None)
+    src = "llm"
+    if groups is None:
+        # Degradation without inventions: the whole batch is one thread, and this is visible in the data
+        # via tg_thread_src, so exactly these can be recomputed later.
+        groups = [{"msgs": list(range(1, len(batch) + 1)), "label": None,
+                   "continues": None}]
+        # A one-message batch did not need the model: it is lonely
+        # trivially, not because of a failure. Mixing this with real degradation
+        # makes the flag useless exactly when it is needed.
+        src = "single" if len(batch) == 1 else "burst"
+    return groups, src
+
+
+def _write_batch(conn, chat_id: int, batch: list, groups: list[dict], src: str) -> dict:
+    """Write the planned groups of one batch: no model call in here."""
     created = 0
     continued = 0
     by_reply = 0
-
-    for batch in _batches(burst):
-        centroid = _burst_centroid(conn, batch)
-        before = min((m["tg_date"] for m in batch if m["tg_date"]), default=None)
-        candidates = _candidate_threads(conn, chat_id, before, centroid)
-
-        groups = split_batch(chat_title, batch, candidates, model=model) if use_llm else None
-        src = "llm"
-        if groups is None:
-            # Degradation without inventions: the whole batch is one thread, and this is visible in the data
-            # via tg_thread_src, so exactly these can be recomputed later.
-            groups = [{"msgs": list(range(1, len(batch) + 1)), "label": None,
-                       "continues": None}]
-            # A one-message batch did not need the model: it is lonely
-            # trivially, not because of a failure. Mixing this with real degradation
-            # makes the flag useless exactly when it is needed.
-            src = "single" if len(batch) == 1 else "burst"
-
-        for g in groups:
-            msgs = [batch[i - 1] for i in g["msgs"]]
-            # Step 0 has priority over the model: Telegram knows the thread exactly.
-            thread_id = None
-            for m in msgs:
-                parent = _reply_parent_thread(conn, m)
-                if parent:
-                    thread_id = parent
-                    by_reply += 1
-                    break
-            msg_src = "reply" if thread_id else src
-            if thread_id is None and g["continues"]:
-                thread_id = g["continues"]
-                continued += 1
-            if thread_id is None:
-                thread_id = _create_thread(conn, chat_id,
-                                           g["label"] or _fallback_label(msgs))
-                created += 1
-            elif g["label"]:
-                # The thread lives on — update the name only if it had none.
-                conn.execute("UPDATE tg_threads SET label = COALESCE(label, ?) WHERE id = ?",
-                             (g["label"], thread_id))
-            if msg_src == "llm":
-                if g.get("orphan"):
-                    msg_src = "orphan"
-                elif len(msgs) == 1:
-                    msg_src = "single"
-            # Provenance is per message: a group may hold both the model's decisions and
-            # misses appended by adjacency. One src for the whole group would make
-            # the guess indistinguishable from a decision — which is exactly what the
-            # field exists for.
-            orphan_idx = set(g.get("orphan_msgs") or [])
-            if orphan_idx and msg_src != "reply":
-                decided = [batch[i - 1] for i in g["msgs"] if i not in orphan_idx]
-                guessed = [batch[i - 1] for i in g["msgs"] if i in orphan_idx]
-                if decided:
-                    _attach(conn, thread_id, decided,
-                            "single" if len(decided) == 1 and msg_src == "llm" else msg_src)
-                _attach(conn, thread_id, guessed, "orphan")
-            else:
-                _attach(conn, thread_id, msgs, msg_src)
-
+    for g in groups:
+        msgs = [batch[i - 1] for i in g["msgs"]]
+        # Step 0 has priority over the model: Telegram knows the thread exactly.
+        thread_id = None
+        for m in msgs:
+            parent = _reply_parent_thread(conn, m)
+            if parent:
+                thread_id = parent
+                by_reply += 1
+                break
+        msg_src = "reply" if thread_id else src
+        if thread_id is None and g["continues"]:
+            thread_id = g["continues"]
+            continued += 1
+        if thread_id is None:
+            thread_id = _create_thread(conn, chat_id,
+                                       g["label"] or _fallback_label(msgs))
+            created += 1
+        elif g["label"]:
+            # The thread lives on — update the name only if it had none.
+            conn.execute("UPDATE tg_threads SET label = COALESCE(label, ?) WHERE id = ?",
+                         (g["label"], thread_id))
+        if msg_src == "llm":
+            if g.get("orphan"):
+                msg_src = "orphan"
+            elif len(msgs) == 1:
+                msg_src = "single"
+        # Provenance is per message: a group may hold both the model's decisions and
+        # misses appended by adjacency. One src for the whole group would make
+        # the guess indistinguishable from a decision — which is exactly what the
+        # field exists for.
+        orphan_idx = set(g.get("orphan_msgs") or [])
+        if orphan_idx and msg_src != "reply":
+            decided = [batch[i - 1] for i in g["msgs"] if i not in orphan_idx]
+            guessed = [batch[i - 1] for i in g["msgs"] if i in orphan_idx]
+            if decided:
+                _attach(conn, thread_id, decided,
+                        "single" if len(decided) == 1 and msg_src == "llm" else msg_src)
+            _attach(conn, thread_id, guessed, "orphan")
+        else:
+            _attach(conn, thread_id, msgs, msg_src)
     return {"created": created, "continued": continued, "by_reply": by_reply}
+
+
+def assign_burst(conn, chat_id: int, chat_title: str, burst: list, *,
+                 model: Optional[str] = None, use_llm: bool = True,
+                 keep_alive: Optional[str] = None) -> dict:
+    """Distribute one burst across threads. Returns a summary for the report."""
+    totals = {"created": 0, "continued": 0, "by_reply": 0}
+    for batch in _batches(burst):
+        groups, src = _plan_batch(conn, chat_id, chat_title, batch, model=model,
+                                  use_llm=use_llm, keep_alive=keep_alive)
+        res = _write_batch(conn, chat_id, batch, groups, src)
+        for k in totals:
+            totals[k] += res[k]
+    return totals
 
 
 def backfill(db_path: str, *, chat_id: Optional[int] = None, dry_run: bool = True,
@@ -640,51 +676,71 @@ def assign_incoming(db_path: str, transcription_id: int) -> Optional[int]:
 
 
 def resettle_pending(db_path: str, *, model: Optional[str] = None,
-                     now: Optional[datetime] = None) -> dict:
+                     now: Optional[datetime] = None, limit: Optional[int] = None,
+                     should_stop: Optional[Callable[[], bool]] = None,
+                     keep_alive: Optional[str] = None) -> dict:
     """Redistribute with the model the bursts that have finished talking.
 
     Takes messages with ``tg_thread_src='pending'`` whose burst has ended
     (silence longer than BURST_GAP_MIN), detaches them and runs them through the usual cascade.
-    Idempotent: what the model has already distributed is not touched."""
+    Idempotent: what the model has already distributed is not touched.
+
+    ``limit`` caps the number of bursts, oldest first across chats, so a backlog goes in
+    batches over several runs. Each model batch of a burst is asked first and then
+    detached, redistributed and committed in one short transaction: a stop between bursts
+    (``should_stop`` is asked before each) leaves the rest pending and consistent, and no
+    write is open while the model answers.
+    ``keep_alive`` is passed to the local model (the scheduler sends "0")."""
     cutoff = ((now or datetime.now()) - timedelta(minutes=BURST_GAP_MIN)).isoformat()
     processed = 0
+    bursts_done = 0
     totals = {"created": 0, "continued": 0, "by_reply": 0}
     with get_db_connection(db_path) as conn:
         rows = conn.execute(
             "SELECT id, tg_chat_id, tg_chat_title, tg_message_id, tg_reply_to, "
-            "tg_date, tg_sender, transcript_text FROM transcriptions "
+            "tg_date, tg_sender, transcript_text, tg_thread_id FROM transcriptions "
             "WHERE source_type = 'telegram' AND deleted_at IS NULL "
             "AND tg_thread_src = 'pending' AND tg_date < ? "
             "ORDER BY tg_chat_id, tg_date", (cutoff,)).fetchall()
         if not rows:
-            return {"resettled": 0, **totals}
-
-        touched = {r["id"] for r in rows}
-        stale_threads = {r["tg_thread_id"] for r in conn.execute(
-            f"SELECT DISTINCT tg_thread_id FROM transcriptions WHERE id IN "
-            f"({','.join('?' * len(touched))}) AND tg_thread_id IS NOT NULL",
-            list(touched)).fetchall()}
-        conn.executemany("UPDATE transcriptions SET tg_thread_id = NULL, "
-                         "tg_thread_src = NULL WHERE id = ?", [(i,) for i in touched])
+            return {"resettled": 0, "bursts": 0, **totals}
 
         by_chat: dict[int, list] = {}
         for r in rows:
             by_chat.setdefault(r["tg_chat_id"], []).append(r)
-        for cid, msgs in by_chat.items():
-            for burst in segment_bursts(msgs):
-                res = assign_burst(conn, cid, msgs[0]["tg_chat_title"], burst,
-                                   model=model, use_llm=len(burst) > 1)
+        # Oldest first across chats: within a chat this keeps the bursts in order, so a reply
+        # never meets a parent that is still provisional from an earlier, skipped burst.
+        bursts = [(cid, msgs[0]["tg_chat_title"], burst)
+                  for cid, msgs in by_chat.items() for burst in segment_bursts(msgs)]
+        bursts.sort(key=lambda b: b[2][0]["tg_date"] or "")
+        if limit:
+            bursts = bursts[:limit]
+
+        for cid, title, burst in bursts:
+            if should_stop is not None and should_stop():
+                break
+            for batch in _batches(burst):
+                # The model answers first, with no write open; the detach and the attach
+                # then go in one short transaction. A model call between a write and its
+                # commit would hold the database write lock for the whole answer and fail
+                # every other writer (UI, job queue, copilot) past the busy timeout.
+                groups, src = _plan_batch(conn, cid, title, batch, model=model,
+                                          use_llm=len(burst) > 1, keep_alive=keep_alive)
+                stale_threads = {m["tg_thread_id"] for m in batch if m["tg_thread_id"]}
+                conn.executemany("UPDATE transcriptions SET tg_thread_id = NULL, "
+                                 "tg_thread_src = NULL WHERE id = ?",
+                                 [(m["id"],) for m in batch])
+                res = _write_batch(conn, cid, batch, groups, src)
                 for k in totals:
                     totals[k] += res[k]
-                processed += len(burst)
-
-        # Threads that became empty after detaching need no cleanup:
-        # _refresh_thread sets msg_count=0, and they do not get into the output.
-        for tid in stale_threads:
-            if tid:
-                _refresh_thread(conn, tid)
-        conn.commit()
-    return {"resettled": processed, **totals}
+                # Threads that became empty after detaching need no cleanup:
+                # _refresh_thread sets msg_count=0, and they do not get into the output.
+                for tid in stale_threads:
+                    _refresh_thread(conn, tid)
+                conn.commit()
+            processed += len(burst)
+            bursts_done += 1
+    return {"resettled": processed, "bursts": bursts_done, **totals}
 
 
 # ============================================================
@@ -735,6 +791,17 @@ def _print(res: dict) -> int:
     return 0
 
 
+def _journaled(db_path: str, name: str, fn, done) -> int:
+    """Run a CLI pass under the scheduler's journal (app/services/passes.py), so the pulse
+    sees manual runs and the two never run the same pass at once."""
+    from app.services import passes
+    ran, res = passes.run_cli(db_path, name, fn, done=done)
+    if not ran:
+        print(json.dumps({"error": f"pass {name} is already running"}))
+        return 1
+    return _print(res)
+
+
 def main(argv: Optional[list] = None) -> int:
     try:
         from dotenv import load_dotenv
@@ -775,9 +842,13 @@ def main(argv: Optional[list] = None) -> int:
                                use_llm=not args.no_llm,
                                only_unassigned=not args.redo))
     if args.command == "resettle":
-        return _print(resettle_pending(args.db, model=args.model))
+        return _journaled(args.db, "resettle",
+                          lambda: resettle_pending(args.db, model=args.model),
+                          lambda r: r.get("resettled", 0))
     if args.command == "close-idle":
-        return _print({"closed": close_idle_threads(args.db, idle_days=args.days)})
+        return _journaled(args.db, "close_idle",
+                          lambda: {"closed": close_idle_threads(args.db, idle_days=args.days)},
+                          lambda r: r["closed"])
     return _print(stats(args.db))
 
 

@@ -284,8 +284,6 @@ def _app_py():
     mod = sys.modules.get("whisper_app_module")
     if mod is None:
         root = Path(__file__).resolve().parents[1]
-        if not (root / "whisper_history.db").exists():
-            pytest.skip("no live DB — not importing app.py")
         spec = importlib.util.spec_from_file_location("whisper_app_module", root / "app.py")
         mod = importlib.util.module_from_spec(spec)
         sys.modules["whisper_app_module"] = mod

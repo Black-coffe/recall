@@ -123,7 +123,7 @@ def test_act_error_mapping(client):
     assert (r.status_code, r.get_json()["error_code"]) == (404, "NOT_FOUND")
     r = _call(client, "post", "/api/tg/deck/101/act", json={"action": "fly"})
     assert (r.status_code, r.get_json()["error_code"]) == (400, "INVALID_ARGUMENT")
-    r = _call(client, "post", "/api/tg/deck/101/act", json={"action": "done"})
+    r = _call(client, "post", "/api/tg/deck/101/act", json={"action": "cancelled"})
     assert (r.status_code, r.get_json()["error_code"]) == (409, "INVALID_TRANSITION")
     _call(client, "post", "/api/tg/deck/101/act", json={"action": "reject"})
     r = _call(client, "post", "/api/tg/deck/101/act", json={"action": "reject"})
@@ -206,9 +206,6 @@ def test_page_has_no_data_and_strings_block(client):
 def live_app():
     mod = sys.modules.get("whisper_app_module")
     if mod is None:
-        db_path = ROOT / "whisper_history.db"
-        if not db_path.exists():
-            pytest.skip("live DB missing, app.py header test skipped")
         sys.path.insert(0, str(ROOT))
         spec = importlib.util.spec_from_file_location("whisper_app_module_miniapp",
                                                       str(ROOT / "app.py"))
@@ -237,9 +234,20 @@ def test_page_only_headers(live_app):
 
 def test_service_worker_bypasses_tg_and_bumps_version():
     sw = (ROOT / "static/sw.js").read_text(encoding="utf-8")
-    assert "const VERSION = 'recall-v103';" in sw
+    assert "const VERSION = 'recall-v105';" in sw
     assert "url.pathname.startsWith('/tg/')" in sw
     assert sw.index("startsWith('/tg/')") < sw.index("networkFirstFallback(req, STATIC_CACHE, '/')")
+
+
+def test_proposal_row_has_done_and_fits_three_buttons():
+    """A proposal card offers Done beside Reject / Postpone, in a row tightened for 360 px phones."""
+    js = (ROOT / "static/js/recall/miniapp.js").read_text(encoding="utf-8")
+    css = (ROOT / "static/css/miniapp.css").read_text(encoding="utf-8")
+    rule = re.search(r"\.ma-row-3 > \.ma-btn \{([^}]*)\}", css)
+    assert rule, "no .ma-row-3 > .ma-btn rule"
+    assert "white-space: normal" in rule.group(1) and "font-size: 15px" in rule.group(1)
+    assert "'ma-row' + (card.kind === 'proposal' ? ' ma-row-3' : '')" in js
+    assert "decide(card, 'done', 'right')" in js
 
 
 def test_script_sends_init_data_and_holds_no_text():

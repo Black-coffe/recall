@@ -1,6 +1,6 @@
 # services — infrastructure
 
-last-verified: 2026-11-12 (4.47.0 pricing line, v65); 2026-11-02 (tg-task-miniapp 4.39.0: v61, Mini App auth class); 2026-10-28 (wave2-recording-calls 4.36.0: DEVICE_ACCESS_DENIED); 2026-10-28 (task-approval 4.35.0: v59, INVALID_TRANSITION); 2026-10-25 (mcp-telegram-automation 4.31.0: gate line, error codes); 2026-10-21 (mcp-pipeline 4.27.0: job result, SLOW_KINDS, error codes, gate lines re-read); 2026-10-20 (retranscribe-versions 4.25.0: SLOW_KINDS, error_codes); 2026-10-19 (mcp-mail-and-keys, 4.24.0; gate/summaries line numbers re-read)
+last-verified: 2026-11-18 (4.51.0 retention line; error_codes NOT_ANALYZED + runtime-code test); 2026-11-12 (4.47.0 pricing, v65); 2026-11-02 (4.39.0 Mini App auth class); older per-spec notes below carry their own versions, line numbers drift
 
 Part of `app/services/*`; hub — [services.md](services.md).
 
@@ -27,9 +27,10 @@ Part of `app/services/*`; hub — [services.md](services.md).
   from the ring start; `gap`: events after the cursor were evicted). Live SSE payloads are unchanged. Reader — `blueprints.md` § automation.py.
 - **app/core/env_file.py** (4.20.0) — the only `.env` writer, `set_env_var`/`unset_env_var` under one `threading.Lock` (details in `root.md`).
 - **app/core/error_codes.py** (4.20.0, stdlib only so `mcp_server.py` can import it) — `ERROR_CODES: dict[code, canonical HTTP status]`,
-  4.30.0 adds `PAST_LIVE_EDGE` 409 and `NOT_RECORDED` 404 (`error_codes.py:108-109`), `status_for(code)` (unknown -> 500), `code_for_status(status)`. `tests/test_error_codes.py` checks only that every `error_code` literal in
-  MCP / blueprints / auth is a key; it does not check that a route answers with the canonical status; dynamic codes (`MailError.code`)
-  were added by hand. The auth gate's `code` key (`HOST_REJECTED`, `ORIGIN_REJECTED`) is not an `error_code` literal.
+  4.30.0 adds `PAST_LIVE_EDGE` 409 and `NOT_RECORDED` 404 (`error_codes.py:108-109`), `status_for(code)` (unknown -> 500), `code_for_status(status)`. 4.51.0 adds `NOT_ANALYZED` 409. `tests/test_error_codes.py` checks every `error_code` literal
+  in MCP / blueprints / auth and (4.51.0) every runtime-built code across `app/**/*.py` + `mcp_server.py` (AST scan:
+  variables, exception `.code`, mapping lookups, helper params followed to callers; unresolvable sites pinned in `_RUNTIME_SITES`,
+  self-checked on synthetic mutations); it does not check that a route answers with the canonical status. The auth gate's `code` key (`HOST_REJECTED`, `ORIGIN_REJECTED`) is not an `error_code` literal.
   4.27.0 adds `NOT_FINALIZED` 409, `PATH_NOT_ALLOWED` 403, `UNSUPPORTED_EXTENSION` 400, `FILE_TOO_LARGE` 413, `UNKNOWN_MODEL` 400 (:102-106).
   4.22.0 adds `APPROVAL_DENIED` 403, `APPROVAL_UNAVAILABLE` 503, `APPROVAL_PENDING` 409, `RATE_CEILING` 429 (:82-86); `RECORDING_ACTIVE` 409 (:57); 4.24.0 adds `USE_GATED_ROUTE` 400 (:78, a plain mail route refuses what only its gated twin may do); 4.25.0 adds `NO_MEDIA` 404 (:57) and `MODEL_NOT_INSTALLED` 400 (:58) for re-transcribe (`ALREADY_RUNNING` 409 :39 was already there).
 - **Approval gate (4.22.0, wiki `approval-gate.md`)** — three layers:
@@ -69,7 +70,7 @@ Part of `app/services/*`; hub — [services.md](services.md).
 - **Audit (4.22.0)** — `app/core/audit_hooks.py`: `register(app)` :120 (before_request timer, after_request `_write`, teardown for a 500);
   `_should_audit()` :55 (non-GET `/api/*` and `/connect/*`; the listener's valid `X-Telegram-Token` skips only non-D routes);
   `_audit_path()` :65 redacts a connect token. `app/repositories/mcp_actions.py`: `insert` :35, `query` :45 (limit 1..200, `before_id`),
-  `purge_older_than(days=90)` :95; `retention.purge_mcp_actions` :119 runs at boot beside `purge_soft_deleted` (`app.py:934`).
+  `purge_older_than(days=90)` :95; `retention.purge_mcp_actions` :119 runs at boot beside `purge_soft_deleted` (`app.py:934`; 4.51.0: it reads linked entity ids before the delete and recomputes their rollups after, `retention.py:76,94`).
   `recording/state.py::recording_active(*, default=False)` :23 — the gate passes `default=True` (fail closed); older callers keep fail-open.
 - **system_monitor.py** (CPU/GPU/RAM snapshot daemon), **file_cleanup.py** (orphan temp-file daemon, read-only DB), **metrics.py** (`MetricsRegistry`, Prometheus text), **file_manager.py** (`FileManager`), **model_updates.py** (PyPI check every 14 days, fail-silent).
 - **local_llm.py** — Ollama HTTP client: `is_available()`, `generate()`, `generate_json()`, `warmup()`, `resolve_model()`;

@@ -734,6 +734,35 @@ def test_save_is_idempotent_after_auto_register(save_client):
     assert rows[0]['title'] == 'Перейменовано'
 
 
+def test_save_files_the_chosen_category_on_the_library_row(save_client):
+    """recording-save-cache-1202: the category went only to /api/transcribe, so an untranscribed
+    call had category_id NULL and every direction filter hid it."""
+    client, db_path = save_client
+    with get_db_connection(db_path) as conn:
+        cat_id = conn.execute('SELECT id FROM categories ORDER BY id LIMIT 1').fetchone()['id']
+    r = client.post('/api/recording/rec_xyz/save', json={'name': 'Фонд', 'category_id': str(cat_id)})
+    assert r.status_code == 200
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT category_id FROM audio_downloads "
+                           "WHERE recording_session_id = 'rec_xyz'").fetchone()
+    assert row['category_id'] == cat_id
+
+
+def test_save_category_wins_over_an_auto_registered_one(save_client):
+    """The finalize callback registered the row with the copilot's direction; the owner's pick wins."""
+    client, db_path = save_client
+    from app.services.recording.library import register_recording
+    with get_db_connection(db_path) as conn:
+        first, second = [r['id'] for r in conn.execute('SELECT id FROM categories ORDER BY id LIMIT 2')]
+    register_recording(db_path, 'rec_xyz', state.recording_service.store.read('rec_xyz'),
+                       category_id=first)
+    client.post('/api/recording/rec_xyz/save', json={'name': 'Фонд', 'category_id': second})
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT category_id FROM audio_downloads "
+                           "WHERE recording_session_id = 'rec_xyz'").fetchone()
+    assert row['category_id'] == second
+
+
 # ---------------------------------------------------------------- call autoprompt (K2)
 
 def _watcher_with_prompt(live=None):

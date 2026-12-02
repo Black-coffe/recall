@@ -27,12 +27,9 @@ import pytest
 
 @pytest.fixture(scope="module")
 def app_module():
-    """Import app.py once per module (slow because of Whisper init)."""
+    """Import app.py once per module (slow because of Whisper init), on the session test DB."""
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sys.path.insert(0, project_root)
-    db_path = os.path.join(project_root, "whisper_history.db")
-    if not os.path.exists(db_path):
-        pytest.skip(f"DB not found at {db_path}, request-id test skipped")
 
     import importlib.util
     app_py_path = os.path.join(project_root, "app.py")

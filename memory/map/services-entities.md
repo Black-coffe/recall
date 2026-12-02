@@ -1,6 +1,6 @@
 # services — entity graph: dedup, TG links
 
-last-verified: 2026-11-02 (evals/gate import order, 4.40.2)
+last-verified: 2026-11-18 (4.51.0 rollups line); 2026-11-02 (evals/gate import order, 4.40.2)
 
 Part of `app/services/*`; hub — [services.md](services.md). Wave 4 (T6.7 + stories 01-04).
 
@@ -33,6 +33,8 @@ Part of `app/services/*`; hub — [services.md](services.md). Wave 4 (T6.7 + sto
     after working through `blockers`.
 - **comments.py** — `link_entities` (`:770`) calls `tg_entities.find_exact_mentions`: the comments layer deliberately does NOT pick up the
   morphology flag of TG ingest.
+- **Rollups (4.51.0)** — `entities.mention_count/meeting_count` count only live links (`enrichment._LIVE_LINK`: transcription not soft-deleted;
+  a link whose transcription row is missing still counts); details — [services-enrichment.md](services-enrichment.md).- **comments.py** feed/list/counts (`comments.py:435,489`) hide comments of a trashed/purged record via `comment_filters.live_target_clause`.
 - **evals/graph_links.py** — read-only measurement of the morphology branch on a DB SNAPSHOT (`mode=ro`; refuses the live one without `--yes-live`,
   guard `is_live_db()`): exact-only vs exact+morph, diff per entity + the number of DISTINCT messages/chats. CLI
   `python -m evals.graph_links --db <path> [--json-out] [--top-n]`.

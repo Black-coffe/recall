@@ -36,6 +36,7 @@
 
     let listEl = null, cats = null, state = null;
     let selecting = false, selected = new Set(), curRows = [], lastData = null;
+    let curCtx = null, lastKey = null;   // for refresh(): the mounted ctx and what is on screen
     // T5.5: cap for "select all N filtered" — beyond this a filter should be
     // narrowed first rather than firing dozens of paginated fetches.
     const SELECT_ALL_CAP = 3000;
@@ -65,6 +66,7 @@
         cats = await UI.loadCategories();
         if (UI.loadTags) await UI.loadTags();
         selecting = false; selected = new Set(); curRows = []; lastData = null;
+        curCtx = ctx; lastKey = null;
         state = {
             search: ctx.query.search || '',
             source_type: ctx.query.source_type || '',
@@ -294,20 +296,43 @@
         };
     }
 
-    async function load(ctx) {
+    // quiet = the archive changed under the open page (refresh()): no skeleton, and the rows
+    // are repainted only when the answer or the category names differ from what is shown.
+    async function load(ctx, quiet) {
         if (!listEl) return;
-        listEl.innerHTML = UI.skeletonList(7);
         const pagerEl = ctx.mount.querySelector('#rcLibPager');
-        pagerEl.innerHTML = '';
+        if (!quiet) {
+            listEl.innerHTML = UI.skeletonList(7);
+            pagerEl.innerHTML = '';
+        }
         try {
             const data = await R.api.history(Object.assign({ page: state.page, per_page: PER_PAGE }, filterParams()));
-            if (!ctx.isCurrent()) return;
+            if (!ctx.isCurrent() || !listEl) return;
+            const key = JSON.stringify([data, (R.state.categories || {}).list || []]);
+            if (quiet && (key === lastKey || selecting)) return;
+            lastKey = key;
             curRows = data.transcriptions || [];
             lastData = data;
             renderRows(ctx);
         } catch (err) {
-            if (ctx.isCurrent()) listEl.innerHTML = UI.error(err && err.message);
+            if (!ctx.isCurrent() || !listEl) return;
+            if (quiet) { console.warn('[library] refresh failed:', err && err.message); return; }
+            listEl.innerHTML = UI.error(err && err.message);
         }
+    }
+
+    // The archive changed (shell data watch). Selection mode is left alone: a redraw could
+    // move rows from under the owner's ticks.
+    async function refresh() {
+        const ctx = curCtx;
+        if (!ctx || !ctx.isCurrent() || !listEl || selecting) return;
+        cats = R.state.categories || await UI.loadCategories();
+        const catSel = ctx.mount.querySelector('#rcLibCat');
+        if (catSel && document.activeElement !== catSel) {
+            catSel.innerHTML = UI.catOptions(state.category_id, { first: 'all' });
+            catSel.value = state.category_id;
+        }
+        await load(ctx, true);
     }
 
     function renderRows(ctx) {
@@ -429,8 +454,10 @@
             ? `<span class="rc-rec__sig">${T('library.lib.tasks', { count: t.open_tasks })}</span>` : '';
         // «Не збагачено» is an exception (for calls/files it is a minority), so it is
         // a signal "Claude has not parsed it yet", not a decorative badge on everything.
+        // A private record (private direction or stop word) is never sent to Claude, so it
+        // says why it has no card instead of looking like a failed enrichment.
         const raw = (src !== 'telegram' && !t.enriched_at)
-            ? `<span class="rc-rec__warn">${T('library.lib.notEnriched')}</span>` : '';
+            ? `<span class="rc-rec__warn">${T(t.private ? 'library.lib.notEnrichedPrivate' : 'library.lib.notEnriched')}</span>` : '';
         // A duplicate stays in the list (its own comments/file/tasks), but its text
         // is already represented by the original — and in search the original takes part.
         const dup = t.duplicate_of
@@ -769,5 +796,5 @@
         return `<div class="rc-pager">${prev}<span class="rc-pager__info">${T('library.lib.pager.page', { page: R.i18n.num(page), pages: R.i18n.num(total), total: T('library.lib.pager.total', { count: d.total, num: R.i18n.num(d.total) }) })}</span>${next}</div>`;
     }
 
-    R.views.library = { render, destroy() { rtStops.forEach(f => f()); rtStops = []; rtRunning = new Map(); listEl = null; state = null; selecting = false; selected = new Set(); curRows = []; } };
+    R.views.library = { render, refresh, destroy() { rtStops.forEach(f => f()); rtStops = []; rtRunning = new Map(); listEl = null; state = null; selecting = false; selected = new Set(); curRows = []; curCtx = null; lastKey = null; } };
 })();

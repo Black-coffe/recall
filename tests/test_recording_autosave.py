@@ -308,7 +308,8 @@ def bp(tmp_path, archive):
     svc = MagicMock()
     svc.store = FakeStore()
     svc.get_state.return_value = {'session_id': SID, 'status': 'finalized', 'is_active': False}
-    sched, _timers, _clock, _runs = make_scheduler(store=svc.store)
+    sched, timers, clock, runs = make_scheduler(store=svc.store)
+    sched.test_timers, sched.test_clock, sched.test_runs = timers, clock, runs
     state.recording_service, state.sse_broker, state.live_transcribe_worker = svc, MagicMock(), None
     state.recording_autosave = sched
     yield app.test_client(), svc, sched
@@ -542,6 +543,82 @@ def test_only_the_first_of_two_saves_starts_the_direction_follow_up(bp, monkeypa
     second = client.post(f'/api/recording/{SID}/save', json={'name': 'Женя'}).get_json()
     assert (first['already_saved'], second['already_saved']) == (False, True)
     assert started == [SID]
+
+
+# ------------------------------------------------------------------ recording-save-cache-1202
+
+def _saveable(svc, monkeypatch, tmp_path):
+    final = tmp_path / 'final.mp3'
+    final.write_bytes(b'ID3')
+    svc.store.m[SID]['final_mp3_path'] = str(final)
+    svc.store.set_name = lambda sid, name: None
+    from app.services.recording import library
+    monkeypatch.setattr(library, 'register_recording', lambda _db, sid, manifest, name=None, **_k: {
+        'download_id': 415, 'file_path': str(final), 'name': name, 'duration_sec': 1510,
+        'file_size': 3, 'created': False})
+
+
+def test_save_survives_a_manifest_locked_by_a_reader(bp, monkeypatch, tmp_path):
+    """2026-11-25 13:33: set_name hit WinError 5 and /save answered an unhandled 500;
+    autosave had been cancelled before, so the call stayed untranscribed for good."""
+    client, svc, sched = bp
+    _saveable(svc, monkeypatch, tmp_path)
+    sched.schedule(SID)
+
+    def locked(_sid, _name):
+        raise PermissionError(13, 'Access is denied', 'manifest.json')
+    svc.store.set_name = locked
+    r = client.post(f'/api/recording/{SID}/save', json={'name': 'Женя', 'transcribe': True})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()['success'] is True
+    assert sched.info(SID)['status'] in ('pending', 'held')
+
+
+def test_a_saved_call_without_a_transcript_is_still_autosaved(bp, monkeypatch, tmp_path):
+    """The tab died (or its /api/transcribe failed) after a good /save: the server transcribes."""
+    client, svc, sched = bp
+    _saveable(svc, monkeypatch, tmp_path)
+    sched.schedule(SID)
+    r = client.post(f'/api/recording/{SID}/save',
+                    json={'name': 'Дзвінок з Женею', 'transcribe': True, 'category_id': '27'})
+    assert r.status_code == 200
+    a = svc.store.m[SID]['autosave']
+    assert a['status'] in ('pending', 'held')
+    assert a['fields'] == {'name': 'Дзвінок з Женею', 'category_id': 27}
+    sched.test_clock.t = float(a['at'])
+    sched.test_timers[-1].fire()
+    assert sched.test_runs == [SID]
+
+
+def test_save_without_transcription_cancels_the_autosave(bp, monkeypatch, tmp_path):
+    """«Save only» is the owner's choice: the server must not transcribe behind it."""
+    client, svc, sched = bp
+    _saveable(svc, monkeypatch, tmp_path)
+    sched.schedule(SID)
+    r = client.post(f'/api/recording/{SID}/save', json={'name': 'Женя', 'transcribe': False})
+    assert r.status_code == 200
+    assert sched.info(SID)['status'] == 'cancelled'
+
+
+def test_job_leaves_a_recording_the_tab_is_transcribing(archive):
+    http = FakeHttp(archive)
+    job = AutosaveJob(base_url='http://127.0.0.1:5050', db_path=archive, store=FakeStore(),
+                      model='large-v3', language='auto', min_confidence=0.6,
+                      is_recording=lambda: False, is_transcribing=lambda aid: aid == 415,
+                      http=http, sleep=lambda _s: None)
+    assert job(SID) == 'skipped_already_transcribed'
+    assert http.calls == []
+
+
+def test_job_carries_the_library_rows_category(archive):
+    conn = sqlite3.connect(archive)
+    conn.execute('ALTER TABLE audio_downloads ADD COLUMN category_id INTEGER')
+    conn.execute('UPDATE audio_downloads SET category_id = 27 WHERE id = 415')
+    conn.commit()
+    conn.close()
+    http = FakeHttp(archive)
+    make_job(archive, http)(SID)
+    assert http.calls[0][2]['category_id'] == '27'
 
 
 def test_loopback_calls_carry_the_ui_token(monkeypatch):

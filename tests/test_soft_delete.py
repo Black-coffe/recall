@@ -363,3 +363,154 @@ class TestPurgeSoftDeleted:
 
         stats = retention.purge_soft_deleted(db_path, grace_days=7)
         assert stats['merges_purged'] == 1
+
+
+# ---------------------------------------------------------------- entity rollups (N24)
+
+ROLLUP_MSG = "entity rollup counts a soft-deleted transcription"
+
+
+def _entity_linked_to(db_path, tids, *, mentions=(3, 2), name='Петро'):
+    """An entity linked to each of ``tids`` with the given per-record mention counts;
+    its rollups start at the full (all-live) numbers."""
+    from app.services import enrichment
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO entities (type, canonical_name, normalized_name) VALUES ('person', ?, ?)",
+            (name, name.lower()),
+        )
+        eid = cur.lastrowid
+        for tid, m in zip(tids, mentions):
+            conn.execute(
+                "INSERT INTO meeting_entities (transcription_id, entity_id, mention_count) "
+                "VALUES (?, ?, ?)", (tid, eid, m),
+            )
+        enrichment._recompute_entity_aggregates(conn.cursor(), {eid})
+        conn.commit()
+    return eid
+
+
+def _counts(db_path, eid):
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            'SELECT mention_count, meeting_count FROM entities WHERE id = ?', (eid,)
+        ).fetchone()
+    return row['mention_count'], row['meeting_count']
+
+
+class TestEntityRollupsLiveOnly:
+    def test_soft_delete_restore_route(self, client):
+        c, db_path = client
+        t1, t2 = _add_transcript(db_path), _add_transcript(db_path)
+        eid = _entity_linked_to(db_path, [t1, t2])
+        assert _counts(db_path, eid) == (5, 2)
+
+        assert c.delete(f'/api/history/{t2}').status_code == 200
+        assert _counts(db_path, eid) == (3, 1), ROLLUP_MSG
+
+        assert c.post(f'/api/history/{t2}/restore').status_code == 200
+        assert _counts(db_path, eid) == (5, 2), ROLLUP_MSG
+
+    def test_purge_recomputes_after_cascade(self, client):
+        c, db_path = client
+        t1, t2 = _add_transcript(db_path), _add_transcript(db_path)
+        eid = _entity_linked_to(db_path, [t1, t2])
+        # Trash written behind the route's back: counts are stale until the purge.
+        with get_db_connection(db_path) as conn:
+            conn.execute('UPDATE transcriptions SET deleted_at = ? WHERE id = ?',
+                         (time.time() - 999999, t2))
+            conn.commit()
+        stats = retention.purge_soft_deleted(db_path, grace_days=7)
+        assert stats['transcriptions_purged'] == 1
+        assert _counts(db_path, eid) == (3, 1), ROLLUP_MSG
+        with get_db_connection(db_path) as conn:
+            n = conn.execute('SELECT COUNT(*) FROM meeting_entities WHERE entity_id = ?',
+                             (eid,)).fetchone()[0]
+        assert n == 1
+
+    def test_soft_delete_then_purge(self, client):
+        c, db_path = client
+        t1, t2 = _add_transcript(db_path), _add_transcript(db_path)
+        eid = _entity_linked_to(db_path, [t1, t2])
+        assert c.delete(f'/api/history/{t2}').status_code == 200
+        with get_db_connection(db_path) as conn:
+            conn.execute('UPDATE transcriptions SET deleted_at = ? WHERE id = ?',
+                         (time.time() - 999999, t2))
+            conn.commit()
+        retention.purge_soft_deleted(db_path, grace_days=7)
+        assert _counts(db_path, eid) == (3, 1), ROLLUP_MSG
+
+    def test_bulk_delete(self, client):
+        c, db_path = client
+        t1, t2 = _add_transcript(db_path), _add_transcript(db_path)
+        eid = _entity_linked_to(db_path, [t1, t2])
+        r = c.post('/api/history/bulk_delete', json={'ids': [t2]})
+        assert r.status_code == 200
+        assert _counts(db_path, eid) == (3, 1), ROLLUP_MSG
+
+    def test_telegram_author_delete(self, tmp_path, monkeypatch):
+        from app.blueprints import telegram as tg
+        monkeypatch.setenv("TELEGRAM_CONTROL_TOKEN", "testtoken")
+        db_path = str(tmp_path / 'tg.db')
+        init_database(db_path)
+        app = Flask(__name__)
+        app.config.update(DATABASE=db_path, TELEGRAM_CONTROL_HOST="127.0.0.1",
+                          TELEGRAM_CONTROL_PORT=5599)
+        app.register_blueprint(tg.telegram_bp)
+        with get_db_connection(db_path) as conn:
+            ids = []
+            for mid in (21, 22):
+                cur = conn.execute(
+                    "INSERT INTO transcriptions (source_type, source_name, transcript_text, "
+                    "language, tg_chat_id, tg_message_id) VALUES ('telegram', 'T', 't', 'uk', -100, ?)",
+                    (mid,),
+                )
+                ids.append(cur.lastrowid)
+            conn.commit()
+        eid = _entity_linked_to(db_path, ids)
+        r = app.test_client().post(
+            "/api/telegram/deleted", json={"chat_id": -100, "message_ids": [22]},
+            headers={"X-Telegram-Token": "testtoken"}).get_json()
+        assert r["marked"] == 1
+        assert _counts(db_path, eid) == (3, 1), ROLLUP_MSG
+
+    def test_link_without_transcription_row_counts_as_before(self, tmp_path):
+        from app.services import enrichment
+        db_path = str(tmp_path / 'orphan.db')
+        init_database(db_path)
+        with get_db_connection(db_path) as conn:
+            conn.execute('PRAGMA foreign_keys = OFF')
+            cur = conn.execute(
+                "INSERT INTO entities (type, canonical_name, normalized_name) "
+                "VALUES ('person', 'Ольга', 'ольга')")
+            eid = cur.lastrowid
+            conn.execute("INSERT INTO meeting_entities (transcription_id, entity_id, mention_count) "
+                         "VALUES (987654, ?, 4)", (eid,))
+            enrichment._recompute_entity_aggregates(conn.cursor(), {eid})
+            conn.commit()
+        assert _counts(db_path, eid) == (4, 1)
+
+
+def test_recount_entities_cli(tmp_path, capsys):
+    from app.services import enrichment
+    db_path = str(tmp_path / 'recount.db')
+    init_database(db_path)
+    t1, t2 = _add_transcript(db_path), _add_transcript(db_path)
+    eid = _entity_linked_to(db_path, [t1, t2])
+    _entity_linked_to(db_path, [t1], mentions=(1,), name='Ганна')   # already right
+    with get_db_connection(db_path) as conn:   # trashed earlier, counts stale
+        conn.execute('UPDATE transcriptions SET deleted_at = ? WHERE id = ?', (time.time(), t2))
+        conn.commit()
+
+    assert enrichment.main(['--db', db_path, 'recount-entities', '--dry-run']) == 0
+    out = capsys.readouterr().out
+    assert 'would change: 1' in out
+    assert '5 -> 3' in out
+    assert _counts(db_path, eid) == (5, 2), "--dry-run must write nothing"
+
+    assert enrichment.main(['--db', db_path, 'recount-entities']) == 0
+    assert 'changed: 1' in capsys.readouterr().out
+    assert _counts(db_path, eid) == (3, 1), ROLLUP_MSG
+
+    assert enrichment.main(['--db', db_path, 'recount-entities']) == 0
+    assert 'changed: 0' in capsys.readouterr().out

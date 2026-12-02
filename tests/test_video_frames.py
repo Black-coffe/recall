@@ -276,3 +276,111 @@ def test_ocr_available_true_when_tesseract_answers(monkeypatch):
     monkeypatch.setattr(dp, '_configure_tesseract', lambda: None)
     monkeypatch.setattr(pytesseract, 'get_tesseract_version', lambda: '5.4.0')
     assert dp.ocr_available() is True
+
+
+# ---------------------------------------------------------------------------
+# ocr-mask-s-1129 S2: re-analysis leaves no stale secrets; listing of damaged recordings
+# ---------------------------------------------------------------------------
+
+@needs_ffmpeg
+def test_forced_reanalysis_leaves_no_secrets_of_old_keyframes(tmp_path, monkeypatch):
+    import sqlite3
+    from app.services import document_parser, embeddings, video_analysis as va
+    screen = {'text': 'password=hunter2xyz', 'words': [[10, 10, 80, 20, 'password=hunter2xyz']]}
+    monkeypatch.setattr(document_parser, 'ocr_available', lambda: True)
+    monkeypatch.setattr(va, 'ocr_words', lambda img: (screen['text'], [list(w) for w in screen['words']]))
+    monkeypatch.setattr(embeddings, 'is_available', lambda: False)
+    db, tid = _seed_recording(tmp_path, [('red', 4), ('blue', 4)])
+    assert va.analyze_video(db, tid, ffmpeg=FFMPEG)['secrets_masked'] > 0
+    conn = sqlite3.connect(db)
+    old_ids = {r[0] for r in conn.execute('SELECT id FROM video_keyframes')}
+    assert conn.execute('SELECT COUNT(*) FROM screen_secrets').fetchone()[0] > 0
+    conn.close()
+
+    screen.update(text='Messages from the team', words=[[10, 10, 80, 20, 'Messages']])
+    assert va.analyze_video(db, tid, force=True, ffmpeg=FFMPEG)['secrets_masked'] == 0
+    conn = sqlite3.connect(db)
+    left = conn.execute('SELECT COUNT(*) FROM screen_secrets').fetchone()[0]
+    new_ids = {r[0] for r in conn.execute('SELECT id FROM video_keyframes')}
+    conn.close()
+    assert left == 0, 'secrets of the replaced keyframes stayed in screen_secrets'
+    assert new_ids and not (new_ids & old_ids)
+
+
+def _load_listing():
+    import importlib.util
+    from pathlib import Path
+    script = Path(__file__).resolve().parent.parent / 'scripts' / 'list_damaged_frames.py'
+    spec = importlib.util.spec_from_file_location('list_damaged_frames', script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _seed_damaged_archive(tmp_path):
+    import sqlite3
+    from app.db.migrations import init_database
+    from app.services.screen_secrets import MASK
+    db = str(tmp_path / 'archive.db')
+    init_database(db)
+    conn = sqlite3.connect(db)
+    frames = {
+        # 1: a junk labeled value (one letter) ate that letter all over the frame
+        1: (f'Me{MASK}{MASK}age from @general-purpo{MASK}e', [('labeled', 'ы')]),
+        # 2: a longer value cut from a word ("passport" -> "port"): only the in-word mask shows it
+        2: (f'pass{MASK} number', [('labeled', 'xqz')]),
+        # 3: a real secret, masked as its own token: not damaged
+        3: (f'password={MASK} and token: {MASK}', [('labeled', 'hunter2xyz'), ('openai_key', 'sk-abcdefghijklmnopqrst')]),
+        # 4: clean frame, no secrets
+        4: ('Plain screen text', []),
+        # 5: a junk punctuation-only value with no visible damage in the text
+        5: ('Readme notes', [('labeled', ',;')]),
+    }
+    for tid, (ocr, secrets) in frames.items():
+        conn.execute("INSERT INTO transcriptions (id, source_type, source_name, file_path) "
+                     "VALUES (?, 'recording', 'Запис', 'x.mp3')", (tid,))
+        cur = conn.execute("INSERT INTO video_keyframes (transcription_id, ts_offset_sec, ocr_text) "
+                           "VALUES (?, 1.0, ?)", (tid, ocr))
+        for kind, value in secrets:
+            conn.execute("INSERT INTO screen_secrets (keyframe_id, kind, value) VALUES (?, ?, ?)",
+                         (cur.lastrowid, kind, value))
+    # a document chunk damaged the same way (outside frames: only counted)
+    conn.execute("INSERT INTO transcriptions (id, source_type, source_name, file_path) "
+                 "VALUES (6, 'file', 'doc.pdf', 'doc.pdf')")
+    conn.execute("INSERT INTO chunks (transcription_id, chunk_index, speaker, text) "
+                 f"VALUES (6, 0, NULL, 'Setting{MASK} page')")
+    conn.commit()
+    conn.close()
+    return db
+
+
+def test_listing_returns_damaged_recordings_only(tmp_path):
+    import sqlite3
+    mod = _load_listing()
+    db = _seed_damaged_archive(tmp_path)
+    conn = sqlite3.connect(db)
+    try:
+        found = mod.find_damaged(conn)
+        other = mod.count_other_sources(conn)
+    finally:
+        conn.close()
+    assert [r['transcription_id'] for r in found] == [1, 2, 5]
+    by_id = {r['transcription_id']: r for r in found}
+    assert by_id[1]['junk_values'] == 1 and by_id[1]['in_word_masks'] == 1
+    assert by_id[2]['junk_values'] == 0 and by_id[2]['in_word_masks'] == 1
+    assert by_id[5]['junk_values'] == 1 and by_id[5]['in_word_masks'] == 0
+    assert other == {'chunks': 1, 'transcriptions': 1}
+
+
+def test_listing_cli_is_read_only_and_never_prints_a_value(tmp_path, capsys):
+    import hashlib
+    mod = _load_listing()
+    db = _seed_damaged_archive(tmp_path)
+    before = hashlib.sha256(open(db, 'rb').read()).hexdigest()
+    assert mod.main(['--db', db, '--dry-run']) == 0
+    out = capsys.readouterr().out
+    assert hashlib.sha256(open(db, 'rb').read()).hexdigest() == before
+    for line in ('1', '2', '5'):
+        assert any(ln.split()[0] == line for ln in out.splitlines() if ln.strip()), out
+    for value in ('ы', 'xqz', ',;', 'hunter2xyz', 'sk-abc'):
+        assert value not in out, f'a secret value leaked into the listing: {value!r}'

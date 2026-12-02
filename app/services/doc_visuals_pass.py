@@ -149,14 +149,16 @@ def _compose(db_path: str, rec: _Record, probe) -> None:
     if rec.row["source_type"] == "telegram":
         from app.blueprints import telegram
         rec.parsed = telegram.parse_doc_media(rec.path, db_path=db_path, allow_claude=rec.allow,
-                                              recording_probe=probe)
+                                              recording_probe=probe, chat_id=rec.row["tg_chat_id"],
+                                              tid=rec.row["id"])
         rec.text = _tg_text(rec.caption, rec.parsed)
         return
     parsed = document_parser.parse_document(rec.path, filename=rec.fname)
     if rec.text_filter is not None:
         document_ingest._apply_filter(parsed, rec.text_filter)
     document_ingest.describe_visuals(parsed, rec.path, db_path=db_path, allow_claude=rec.allow,
-                                     text_filter=rec.text_filter, recording_probe=probe)
+                                     text_filter=rec.text_filter, recording_probe=probe,
+                                     tid=rec.row["id"])
     rec.parsed, rec.text = parsed, parsed["text"]
 
 
@@ -239,7 +241,8 @@ def _write(db_path: str, rec: _Record, probe) -> bool:
     if rec.parsed is None:
         from app.blueprints import telegram
         rec.parsed = telegram.parse_doc_media(rec.path, db_path=db_path, allow_claude=rec.allow,
-                                              recording_probe=probe)
+                                              recording_probe=probe, chat_id=rec.row["tg_chat_id"],
+                                              tid=rec.row["id"])
         rec.text = _tg_text(rec.caption, rec.parsed)
     if rec.text == rec.row["transcript_text"]:
         return False

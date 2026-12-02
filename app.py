@@ -1364,6 +1364,24 @@ def _maybe_start_pipes():
         except Exception as e:
             logger.warning("Brief buttons failed to start: %s", e, exc_info=True)
 
+def _maybe_start_passes():
+    """Scheduled Telegram passes (app/services/passes.py, tg-passes-pulse-1128).
+
+    Only under ``__main__``, never under pytest (importing app.py starts nothing).
+    ``PASSES_ENABLED=0`` -> one log line and nothing more."""
+    if not _settings.env_bool('PASSES_ENABLED'):
+        logger.info("Passes: disabled (PASSES_ENABLED=0)")
+        return
+    try:
+        from app.services.passes import PassScheduler
+        scheduler = PassScheduler(db_path=app.config['DATABASE'])
+    except Exception as e:
+        logger.warning("Passes failed to start: %s", e, exc_info=True)
+        return
+    app.extensions['pass_scheduler'] = scheduler
+    scheduler.start()
+
+
 def _maybe_start_mail():
     """Gmail ingest poller (app/services/mail_sync.py).
 
@@ -1498,6 +1516,7 @@ if __name__ == '__main__':
     if not debug_mode or os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
         _maybe_start_call_watcher()
         _maybe_start_pipes()
+        _maybe_start_passes()
         _maybe_start_mail()
         _maybe_start_calendar()
         _maybe_start_drive()

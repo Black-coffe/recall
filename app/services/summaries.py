@@ -222,6 +222,20 @@ def summarize_thread(conn, thread_id: int, *, model: Optional[str] = None,
                 "cost_est_usd_input_only": _estimate_cost(eff_model, tokens_est)}
 
     id_by_n = {n: m["id"] for n, m in enumerate(messages, 1)}
+
+    # privacy-whole-1128: no message of a private record (a chat in a private direction, a stop
+    # word) goes to Claude; a thread left with nothing, or with a stop-word title, keeps no
+    # summary and stays a candidate (a chat moved out of the direction is picked up). Fail closed.
+    from app.services import privacy
+    try:
+        private = privacy.private_records_conn(conn, list(id_by_n.values()))
+        title_private = privacy.has_stop_word(head.get("chat_title")) or             privacy.has_stop_word(head.get("label"))
+    except privacy.PrivacyError:
+        return {"thread_id": thread_id, "status": "privacy_unverified"}
+    payload = [p for p in payload if id_by_n.get(p["n"]) not in private]
+    if title_private or not payload:
+        return {"thread_id": thread_id, "status": "private"}
+
     source_ids = [id_by_n[p["n"]] for p in payload if p["n"] in id_by_n]
 
     try:
@@ -283,11 +297,13 @@ def backfill(db_path: str, *, model: Optional[str] = None, dry_run: bool = True,
         logger.warning("[summaries] backfill skipped: no ANTHROPIC_API_KEY")
         return {"skipped": True, "reason": "no_api_key", "candidates": len(ids)}
 
-    stat = {"threads": 0, "verbatim": 0, "failed": 0, "candidates": len(ids)}
+    stat = {"threads": 0, "verbatim": 0, "failed": 0, "private": 0, "candidates": len(ids)}
     for i, tid in enumerate(ids, 1):
         with get_db_connection(db_path) as conn:
             res = summarize_thread(conn, tid, model=eff_model, dry_run=False)
-        if res.get("status") != "ok":
+        if res.get("status") == "private":
+            stat["private"] += 1
+        elif res.get("status") != "ok":
             stat["failed"] += 1
         else:
             stat["threads"] += 1

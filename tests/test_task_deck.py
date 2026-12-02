@@ -184,7 +184,20 @@ def test_act_rejects_action_not_for_kind(db):
     with pytest.raises(ValueError):
         task_deck.act(db, 11, "approve", source="telegram", actor="x", today=TODAY)
     with pytest.raises(ValueError):
-        task_deck.act(db, 100, "done", source="telegram", actor="x", today=TODAY)
+        task_deck.act(db, 100, "cancelled", source="telegram", actor="x", today=TODAY)
+
+
+def test_done_straight_from_a_proposal_card_and_undo(db):
+    """Mini App «Done» on a proposal: the task was already done, no «Take» first."""
+    _seed(db, overdue=0, stuck=0, proposals=1)
+    task_deck.build_deck(db, today=TODAY)
+    res = task_deck.act(db, 100, "done", source="telegram", actor="x", today=TODAY)
+    assert _row(db, 100)["status"] == "done"
+    assert res["card"]["state"] == "decided" and res["card"]["decision"] == "done"
+    assert res["deck"]["summary"]["done"] == 1
+    back = task_deck.undo(db, 100, source="telegram", actor="x", today=TODAY)
+    assert _row(db, 100)["status"] == "proposed"
+    assert back["card"]["state"] == "pending" and "done" in back["card"]["actions"]
 
 
 def test_undo_postponed_proposal_restores_both(db):
@@ -320,3 +333,28 @@ def test_hidden_count_is_stable_across_calls(db):
     ext = task_deck.extend(db, today=TODAY)
     assert ext["hidden"] == first["hidden"]
     assert task_deck.build_deck(db, today=TODAY)["hidden"] == first["hidden"]
+
+
+def _backlog(db, *ids):
+    with get_db_connection(db) as conn:
+        conn.executemany("UPDATE action_items SET backlog = 1 WHERE id = ?", [(i,) for i in ids])
+        conn.commit()
+
+
+def test_backlog_takes_two_slots_after_fresh_proposals(db):
+    _seed(db, overdue=4, stuck=3, proposals=12)
+    for i, imp in enumerate((0, 2, 1)):
+        _add(db, 300 + i, f"Backlog job {i}", due="2026-08-01", importance=imp)
+    _backlog(db, 300, 301, 302)
+    deck = task_deck.build_deck(db, today=TODAY)
+    fresh = [r["id"] for r in commitments.proposal_queue(db, limit=100, backlog=False)]
+    assert _ids(deck) == [11, 12, 13, 14, 21] + fresh[:3] + [301, 302]
+
+
+def test_backlog_never_fills_more_than_two_slots(db):
+    _seed(db, overdue=0, stuck=0, proposals=2)
+    for i in range(6):
+        _add(db, 300 + i, f"Backlog job {i}")
+    _backlog(db, *range(300, 306))
+    deck = task_deck.build_deck(db, today=TODAY)
+    assert _ids(deck) == [100, 101, 300, 301]

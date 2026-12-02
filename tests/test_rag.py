@@ -400,11 +400,12 @@ def test_answer_question_success_extracts_text_and_usage(monkeypatch):
     assert captured["kwargs"]["model"] == models_mod.HAIKU_4_5
 
 
-@pytest.mark.parametrize("channel,seen", [("mcp", False), ("ui", True)])
+@pytest.mark.parametrize("channel,seen", [("mcp", False), ("ui", False)])
 def test_answer_question_mcp_hides_private_screen_text_before_claude(monkeypatch, channel, seen):
     """mcp-visual-privacy-02: text from the screen of a private record does not reach Claude from MCP;
-    the Recall interface (ui) is not affected by the filter."""
+    since privacy-whole-1128 the Recall interface (ui) does not send it either."""
     from app.services import privacy
+    monkeypatch.setattr(privacy, "private_records", lambda db, tids: {77} & set(tids))
     screen = {"transcription_id": 77, "chunk_id": 900, "chunk_index": 40, "speaker": "екран",
               "section": "кадр 00:12:30", "text": "Позовна заява Петренко", "source_type": "recording",
               "source_name": "Нарада", "meeting_date": "2026-10-01", "start_time": 750.0}

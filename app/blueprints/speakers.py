@@ -544,6 +544,24 @@ def speakers_stats():
 
         # The second layer: correspondence authors. The units here are different (messages, chats),
         # so it is a separate list, not extra rows added to `speakers`.
+        # privacy-whole-1128: for a non-UI reader (MCP) messages of private records do not exist,
+        # so a sender known only from them is not named. The UI counts everything.
+        priv_sql, priv_params = '', []
+        if not _is_ui():
+            from app.services import privacy
+            try:
+                priv_sql, priv_params = privacy.private_category_sql(conn)
+                if privacy.stop_words():
+                    tg_ids = [r[0] for r in conn.execute(
+                        "SELECT id FROM transcriptions WHERE source_type = 'telegram' "
+                        "AND deleted_at IS NULL" + priv_sql, priv_params)]
+                    hidden = sorted(privacy.private_records_conn(conn, tg_ids))
+                    if hidden:
+                        priv_sql += f" AND id NOT IN ({','.join('?' * len(hidden))})"
+                        priv_params = [*priv_params, *hidden]
+            except privacy.PrivacyError:
+                logger.warning("[speakers] stats: privacy not verified - no senders for a non-UI caller")
+                priv_sql, priv_params = ' AND 1 = 0', []
         tg_rows = conn.execute('''
             SELECT tg_sender AS name, COUNT(*) AS messages,
                    COUNT(DISTINCT tg_chat_id) AS chats,
@@ -552,9 +570,10 @@ def speakers_stats():
             FROM transcriptions
             WHERE source_type = 'telegram' AND deleted_at IS NULL
               AND tg_sender IS NOT NULL AND tg_sender <> ''
+            ''' + priv_sql + '''
             GROUP BY tg_sender
             ORDER BY messages DESC
-        ''').fetchall()
+        ''', priv_params).fetchall()
 
         # `deleted_at IS NULL` is mandatory here: deleting a single record is soft
         # (sets `deleted_at`), and the `transcription_speaker_map` rows stay

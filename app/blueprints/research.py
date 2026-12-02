@@ -40,6 +40,25 @@ def _parse_axes(source) -> tuple:
     )
 
 
+def _public(collected: dict) -> "dict | None":
+    """privacy-whole-1128: for a non-UI reader (MCP) private records do not exist; None = the
+    check failed (the caller refuses). The UI sees everything."""
+    from app.core import auth
+    from app.services import privacy
+    if auth.classify_request()[0] == 'ui':
+        return collected
+    try:
+        return privacy.filter_collected(_db(), collected)
+    except privacy.PrivacyError:
+        logger.warning("[research] privacy not verified - nothing for a non-UI caller")
+        return None
+
+
+def _privacy_failed():
+    return jsonify({"success": False, "error": tr('knowledge.memory.err.privacy_unverified'),
+                    "error_code": "PRIVACY_CHECK_FAILED"}), 503
+
+
 def _filename(terms: list[str], suffix: str, display=None) -> str:
     base = display or "-".join(terms[:3]) or "research"
     base = re.sub(r"[^\w\-]+", "-", base, flags=re.UNICODE).strip("-").lower() or "research"
@@ -72,8 +91,10 @@ def preview():
         category_id, tags, since, until = _parse_axes(request.args)
     except ValueError as e:
         return jsonify({"success": False, "error": str(e)}), 400
-    collected = research.collect(_db(), q, category_id, display=display,
-                                 tags=tags, since=since, until=until)
+    collected = _public(research.collect(_db(), q, category_id, display=display,
+                                         tags=tags, since=since, until=until))
+    if collected is None:
+        return _privacy_failed()
     # Light preview list (without heavy fragments) - for the UI.
     sample = [{
         "id": r["id"], "source_type": r["source_type"], "title": r["title"],
@@ -97,8 +118,10 @@ def originals():
     except ValueError as e:
         return jsonify({"success": False, "error": str(e)}), 400
     base_url = request.host_url  # e.g. http://localhost:5050/
-    collected = research.collect(_db(), q, category_id, display=display,
-                                 tags=tags, since=since, until=until)
+    collected = _public(research.collect(_db(), q, category_id, display=display,
+                                         tags=tags, since=since, until=until))
+    if collected is None:
+        return _privacy_failed()
     markdown = research.render_originals_md(collected, base_url)
     return jsonify({
         "success": True,

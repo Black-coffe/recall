@@ -137,6 +137,29 @@ import sqlite3
 
 logger = logging.getLogger(__name__)
 
+# Archive tables whose writes the web page must see (v69). Each gets AFTER INSERT/UPDATE/DELETE
+# triggers `datagen_<table>_ai|au|ad` that bump `data_generation.gen`. The second line holds the
+# owner-visible tables around the archive core (Telegram chats and threads, speakers, calendar,
+# bookmarks): a screen that shows them must see an MCP or listener write too.
+DATA_GENERATION_TABLES = (
+    'transcriptions', 'chunks', 'audio_downloads', 'categories', 'tags', 'record_tags',
+    'action_items', 'comments', 'entities', 'entity_aliases', 'meeting_entities',
+    'tg_monitored_chats', 'tg_threads', 'speakers', 'transcription_speaker_map',
+    'calendar_events', 'segment_bookmarks',
+)
+
+
+def _create_data_generation_triggers(c) -> None:
+    """Create the change-counter triggers on every archive table that exists (idempotent)."""
+    have = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for table in DATA_GENERATION_TABLES:
+        if table not in have:
+            continue
+        for suffix, event in (('ai', 'INSERT'), ('au', 'UPDATE'), ('ad', 'DELETE')):
+            c.execute(f"CREATE TRIGGER IF NOT EXISTS datagen_{table}_{suffix} "
+                      f"AFTER {event} ON {table} BEGIN "
+                      f"UPDATE data_generation SET gen = gen + 1 WHERE id = 1; END")
+
 
 def init_database(db_path: str):
     """Creates the DB (if absent) and applies all pending migrations."""
@@ -2540,6 +2563,61 @@ def init_database(db_path: str):
         c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
                   "(66, 'pipe_runs.text: delivered brief text for ok runs')")
         logger.info("Migration v66: pipe_runs.text")
+
+    # === v67: pass_runs (tg-passes-pulse-1128) - journal of the scheduled Telegram passes ===
+    # One row per pass run, scheduled or from the CLI. A `running` row is the cross-process
+    # guard: younger than 30 min it blocks a second start, older it is closed as `error`.
+    if current_version < 67:
+        c.execute('''CREATE TABLE IF NOT EXISTS pass_runs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        pass TEXT NOT NULL,
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT,
+                        status TEXT NOT NULL
+                            CHECK(status IN ('ok', 'skipped', 'busy', 'error', 'running')),
+                        done INTEGER NOT NULL DEFAULT 0,
+                        "left" INTEGER,
+                        cost_usd REAL,
+                        error TEXT)''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_pass_runs_pass ON pass_runs(pass, started_at)")
+        c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                  "(67, 'pass_runs: journal of the scheduled Telegram passes')")
+        logger.info("Migration v67: pass_runs")
+
+    # === v68: action_items.backlog (tg-passes-pulse-1128 S4) - tasks from stale threads ===
+    # 1 = extracted from a Telegram thread whose last message was older than 14 days: never
+    # expires on its own and takes at most 2 slots of a deck batch. Additive; old rows get 0.
+    if current_version < 68:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(action_items)").fetchall()}
+        if 'backlog' not in cols:
+            c.execute("ALTER TABLE action_items ADD COLUMN backlog INTEGER NOT NULL DEFAULT 0")
+        c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                  "(68, 'action_items.backlog: tasks from stale Telegram threads')")
+        logger.info("Migration v68: action_items.backlog")
+
+    # === v69: data_generation (recording-save-cache-1202 S4) - archive change counter ===
+    # One row, bumped by triggers on the archive tables, so a write from any process (app.py,
+    # the Telegram listener, the MCP server) moves it. The web page polls /api/data-version and
+    # refreshes its caches when it changes. Bookkeeping tables (jobs, audit) carry no trigger.
+    if current_version < 69:
+        began_here = not conn.in_transaction
+        if began_here:
+            c.execute('BEGIN IMMEDIATE')
+        try:
+            c.execute('''CREATE TABLE IF NOT EXISTS data_generation (
+                            id INTEGER PRIMARY KEY CHECK (id = 1),
+                            gen INTEGER NOT NULL DEFAULT 0)''')
+            c.execute("INSERT OR IGNORE INTO data_generation (id, gen) VALUES (1, 0)")
+            _create_data_generation_triggers(c)
+            c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                      "(69, 'data_generation: archive change counter bumped by triggers')")
+            if began_here:
+                conn.commit()
+        except Exception:
+            if began_here:
+                conn.rollback()
+            raise
+        logger.info("Migration v69: data_generation counter and triggers")
 
     conn.commit()
     conn.close()

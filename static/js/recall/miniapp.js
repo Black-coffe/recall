@@ -198,10 +198,17 @@
         actionsBar.appendChild(button(t('action.' + primary), 'ma-btn-primary ma-wide', function () {
             decide(card, primary, 'right');
         }));
-        var row = el('div', 'ma-row');
+        // A proposal row holds three buttons: `ma-row-3` keeps them inside a 360 px phone.
+        var row = el('div', 'ma-row' + (card.kind === 'proposal' ? ' ma-row-3' : ''));
         row.appendChild(button(t('action.' + negative), 'ma-btn-danger', function () {
             decide(card, negative, 'down');
         }));
+        // A proposal that was already done closes as done, with no «Take» first.
+        if (card.kind === 'proposal') {
+            row.appendChild(button(t('action.done'), 'ma-btn-secondary', function () {
+                decide(card, 'done', 'right');
+            }));
+        }
         row.appendChild(button(t('action.postpone'), 'ma-btn-secondary', function () {
             openPostpone(card);
         }));

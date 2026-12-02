@@ -20,6 +20,7 @@ from typing import Optional
 
 from app.db.connection import get_db_connection
 from app.repositories import transcriptions as tx_repo
+from app.services import enrichment
 
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,8 @@ def purge_soft_deleted(db_path: str, grace_days: Optional[float] = None) -> dict
                 "WHERE deleted_at IS NOT NULL AND deleted_at < ?",
                 (cutoff,),
             ).fetchall()
+            # Read before the delete: the FK cascade removes the link rows (N24).
+            entity_ids = enrichment.entity_ids_for_transcriptions(conn, [r["id"] for r in rows])
             for row in rows:
                 # The same contract as the previous physical DELETE
                 # (transcription.py): the file of youtube/file sources is deleted
@@ -88,6 +91,7 @@ def purge_soft_deleted(db_path: str, grace_days: Optional[float] = None) -> dict
                 )
                 tx_repo.delete_by_id(conn, row["id"])
                 stats["transcriptions_purged"] += 1
+            enrichment._recompute_entity_aggregates(conn, set(entity_ids))
 
             # --- audio_downloads ---
             arows = conn.execute(

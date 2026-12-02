@@ -246,6 +246,27 @@ def _describe(video: str, t: float, backend: Optional[str], ffmpeg: Optional[str
             logger.warning("temporary frame not deleted: %s", path, exc_info=True)
 
 
+def cloud_vision_backend(db_path: str, transcription_id: int,
+                         vision_backend: Optional[str]) -> Optional[str]:
+    """The frame-description backend for this record: a backend resolving to Claude becomes
+    ``'local'`` for a private record (a private direction, a stop word) or when the check fails
+    (privacy-whole-1128: its frames never go to Anthropic). Other backends are kept as given."""
+    from app.services import privacy
+    from app.services import video_vision as _vv
+    if _vv._backend(vision_backend) != 'claude':
+        return vision_backend
+    try:
+        if privacy.record_allowed(db_path, transcription_id):
+            return vision_backend
+    except privacy.PrivacyError:
+        logger.warning("[video_analysis] tx=%s: privacy not verified - frames described locally",
+                       transcription_id)
+        return 'local'
+    logger.info("[video_analysis] tx=%s: private record - frames described locally",
+                transcription_id)
+    return 'local'
+
+
 def analyze_video(
     db_path: str,
     transcription_id: int,
@@ -285,6 +306,9 @@ def analyze_video(
         return {'has_video': False, 'skipped': 'no video', 'error_code': 'NO_VIDEO'}
     video = info['primary_video_path']
     offset = float(info.get('start_offset_sec') or 0.0)
+
+    if describe:
+        vision_backend = cloud_vision_backend(db_path, transcription_id, vision_backend)
 
     cfg = _load_cfg()
     cfg_max = vf.DEFAULT_MAX_FRAMES

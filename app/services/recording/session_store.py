@@ -47,9 +47,12 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+import psutil
 
 
 logger = logging.getLogger(__name__)
@@ -75,6 +78,12 @@ STATUS_CRASHED = 'crashed'
 STATUS_DISCARDED = 'discarded'
 
 ACTIVE_STATUSES = frozenset({STATUS_RECORDING, STATUS_PAUSED, STATUS_STOPPING})
+
+# Windows: os.replace/unlink fail with WinError 5 while another thread (or an antivirus) holds
+# the file open for a moment (recording-save-cache-1202: /save -> 500 on 2026-11-25 and 11-30,
+# 127x "flush mic/system error"). Such a lock clears in milliseconds: retry with a short backoff.
+_LOCK_RETRIES = 8
+_LOCK_BACKOFF_SEC = 0.05
 
 STREAM_MIC = 'mic'
 STREAM_SYSTEM = 'system'
@@ -175,6 +184,12 @@ class SessionStore:
             'auto_name': auto_name or _default_auto_name(),
             'started_by': started_by,
         }
+        # The process writing this session: boot recovery in another
+        # process (a second app.py, a test importing it) leaves it alone.
+        # Without it the session is recovered as before the owner guard.
+        owner = _this_process_owner(session_id)
+        if owner is not None:
+            manifest['owner'] = owner
         if system_source is not None:
             manifest['streams'][STREAM_SYSTEM]['source'] = dict(system_source)
             manifest['streams'][STREAM_SYSTEM]['source_events'] = []
@@ -481,9 +496,18 @@ class SessionStore:
         return out
 
     def list_orphaned(self) -> list[dict]:
-        """Sessions in an active status (recording/paused/stopping).
-        Called at application start for recovery."""
-        return [m for m in self.list_all() if m.get('status') in ACTIVE_STATUSES]
+        """Sessions in an active status (recording/paused/stopping) whose
+        owner process is gone. Called at application start for recovery.
+
+        A session owned by another live process (same PID and create time)
+        is still being written there and is left out. A manifest without
+        ``owner`` (older than recording-recovery-live-guard), a dead or
+        reused PID, and this process's own sessions are listed: recovery
+        runs at boot, before this process records anything.
+        """
+        return [m for m in self.list_all()
+                if m.get('status') in ACTIVE_STATUSES
+                and not _owner_alive_elsewhere(m)]
 
     def list_unfinalized(self) -> list[dict]:
         """``crashed`` sessions that never got a ``final.mp3``.
@@ -512,11 +536,48 @@ class SessionStore:
         return out
 
     def delete(self, session_id: str) -> None:
-        """Deletes the session folder completely. Idempotent."""
+        """Deletes the session folder completely. Idempotent.
+
+        Audio goes first and the manifest last: a file that cannot be removed (still locked by a
+        writer that is closing) leaves the folder WITH its manifest, marked ``discarded``, so the
+        leftover stays visible to every reader of :meth:`list_all` instead of becoming audio
+        nobody can find (recording-save-cache-1202).
+        """
         import shutil
         session_dir = self.session_dir(session_id)
         if session_dir.exists():
-            shutil.rmtree(session_dir, ignore_errors=True)
+            manifest_path = session_dir / MANIFEST_FILENAME
+            if manifest_path.is_file():
+                try:
+                    self.update_status(session_id, STATUS_DISCARDED)
+                except (OSError, SessionStoreError) as e:
+                    logger.warning("delete %s: could not mark the manifest discarded: %s", session_id, e)
+            left: list[str] = []
+            for entry in session_dir.iterdir():
+                if entry.name == MANIFEST_FILENAME:
+                    continue
+                try:
+                    if entry.is_dir():
+                        _retry_locked(lambda p=entry: shutil.rmtree(p))
+                    else:
+                        _retry_locked(lambda p=entry: os.unlink(p))
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    logger.warning("delete %s: %s not removed: %s", session_id, entry.name, e)
+                    left.append(entry.name)
+            if left:
+                logger.warning("delete %s: kept the manifest, %d file(s) still on disk: %s",
+                               session_id, len(left), left)
+            else:
+                try:
+                    if manifest_path.exists():
+                        _retry_locked(lambda: os.unlink(manifest_path))
+                    session_dir.rmdir()
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    logger.warning("delete %s: folder not removed: %s", session_id, e)
         with self._locks_guard:
             self._locks.pop(session_id, None)
 
@@ -532,9 +593,12 @@ class SessionStore:
 
     def _read_manifest(self, session_dir: Path) -> dict:
         manifest_path = session_dir / MANIFEST_FILENAME
-        try:
+
+        def _load() -> dict:
             with open(manifest_path, 'r', encoding='utf-8') as f:
-                manifest = json.load(f)
+                return json.load(f)
+        try:
+            manifest = _retry_locked(_load)
         except FileNotFoundError as e:
             raise SessionStoreError(f"Manifest not found: {manifest_path}") from e
         except json.JSONDecodeError as e:
@@ -565,10 +629,67 @@ class SessionStore:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, manifest_path)
+        # A reader holding manifest.json open blocks the replace on Windows for a moment.
+        _retry_locked(lambda: os.replace(tmp_path, manifest_path))
 
 
 # ------------------------------------------------------------- helpers
+
+def _retry_locked(fn: Callable[[], Any]) -> Any:
+    """Run ``fn``, retrying a ``PermissionError`` (a file briefly held open on Windows).
+
+    Other errors propagate at once; the last ``PermissionError`` propagates after the retries.
+    """
+    for attempt in range(_LOCK_RETRIES):
+        try:
+            return fn()
+        except PermissionError:
+            if attempt == _LOCK_RETRIES - 1:
+                raise
+            time.sleep(_LOCK_BACKOFF_SEC * (attempt + 1))
+    return None   # unreachable: the loop returns or raises
+
+
+def _this_process_owner(session_id: str) -> Optional[dict]:
+    """This process's ``{pid, started}``, or None when psutil fails.
+
+    A psutil error must never stop a recording from starting; the session is
+    then written without ``owner`` and recovered as before the owner guard.
+    """
+    try:
+        proc = psutil.Process()
+        return {'pid': proc.pid, 'started': proc.create_time()}
+    except Exception as e:
+        logger.warning("Owner of session %s not recorded, psutil failed: %s", session_id, e)
+        return None
+
+
+def _owner_alive_elsewhere(manifest: dict) -> bool:
+    """True when the manifest's owner is another process that is still alive.
+
+    A psutil error counts as "not alive" (logged) so recovery never silently
+    stops working.
+    """
+    owner = manifest.get('owner')
+    if not isinstance(owner, dict):
+        return False
+    pid, started = owner.get('pid'), owner.get('started')
+    if not isinstance(pid, int) or not isinstance(started, (int, float)):
+        return False
+    if pid == os.getpid():
+        return False
+    try:
+        if not psutil.pid_exists(pid):
+            return False
+        alive_started = psutil.Process(pid).create_time()
+    except psutil.NoSuchProcess:
+        return False
+    except Exception as e:
+        logger.warning("Owner check of session %s (pid %s) failed, treating it as orphaned: %s",
+                       manifest.get('session_id'), pid, e)
+        return False
+    return abs(alive_started - float(started)) < 1.0
+
 
 def _now_iso() -> str:
     """ISO-8601 in UTC with a timezone suffix."""

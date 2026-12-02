@@ -155,3 +155,134 @@ def test_recent_endpoint_limit_is_bounded(client):
     """A ceiling is needed: the page scrolls, it does not dump the archive in one request."""
     c, _ = client
     assert c.get('/api/comments/recent?limit=99999').get_json()["limit"] == 500
+
+
+# ------------------------------------------- soft-deleted target (P13)
+
+_HIDDEN_MSG = "comment of a soft-deleted transcription is listed"
+
+
+def _unit4(v):
+    import numpy as np
+    a = np.asarray(v, dtype=np.float32)
+    return a / np.linalg.norm(a)
+
+
+@pytest.fixture
+def fake_embeddings(monkeypatch):
+    import numpy as np
+    from app.services import embeddings, retrieval
+    monkeypatch.setattr(embeddings, "EMBED_DIM", 4)
+    monkeypatch.setattr(embeddings, "is_available", lambda: True)
+    monkeypatch.setattr(embeddings, "embed_query", lambda q: _unit4([1.0, 0, 0, 0]))
+    monkeypatch.setattr(embeddings, "embed_texts",
+                        lambda texts, batch_size=32: np.stack(
+                            [_unit4([1.0, 0, 0, 0]) for _ in texts]))
+    retrieval._reset_vector_cache()
+    yield embeddings
+    retrieval._reset_vector_cache()
+
+
+def _set_deleted(path, tid, value):
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE transcriptions SET deleted_at = ? WHERE id = ?", (value, tid))
+    conn.commit(); conn.close()
+
+
+def _comments_snapshot(path):
+    conn = sqlite3.connect(path)
+    rows = conn.execute("SELECT * FROM comments ORDER BY id").fetchall()
+    conn.close()
+    return rows
+
+
+def test_comment_of_soft_deleted_transcription_is_hidden_and_comes_back(db, fake_embeddings):
+    from app.services import retrieval
+    tid = _add_tx(db, "Розмова про бюджет")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO chunks (transcription_id, chunk_index, start_time, end_time, "
+        "speaker, text, embedding) VALUES (?, 0, 0, 10, 'Ви', 'обговорили бюджет', ?)",
+        (tid, _unit4([1.0, 0, 0, 0]).tobytes()))
+    conn.execute("INSERT INTO audio_downloads (youtube_url, youtube_id, title, "
+                 "file_path) VALUES ('u', 'y', 'Аудіозапис', 'f.mp3')")
+    aid = conn.execute("SELECT id FROM audio_downloads").fetchone()[0]
+    conn.commit(); conn.close()
+
+    on_tx = comments.create(db, "transcription", tid, "насправді бюджет 12 тисяч",
+                            kind="correction")
+    on_media = comments.create(db, "audio_download", aid, "бюджет у файлі", kind="note")
+    comments.index_comment(db, on_tx["id"])
+    comments.index_comment(db, on_media["id"])
+
+    def feed_ids():
+        return {c["id"] for c in comments.list_recent(db)["comments"]}
+
+    def search_ids(scope=None):
+        retrieval._reset_vector_cache()
+        res = retrieval.search(db, "бюджет", top_k=10, scope_tids=scope)
+        return {c.get("comment_id") for c in res["chunks"]
+                if c.get("source_type") == "comment"}
+
+    def attached_ids():
+        chunks = [{"transcription_id": tid, "source_type": "transcript"}]
+        return {c["comment_id"] for c in retrieval.attach_comments(db, chunks)}
+
+    def visible_everywhere():
+        d = comments.list_recent(db)
+        assert on_tx["id"] in feed_ids()
+        assert d["total"] == 2 and d["by_kind"] == {"correction": 1, "note": 1}
+        assert [c["id"] for c in comments.list_for(db, "transcription", tid)] == [on_tx["id"]]
+        assert on_tx["id"] in search_ids()
+        assert on_tx["id"] in search_ids(scope=[tid])
+        assert on_tx["id"] in attached_ids()
+
+    visible_everywhere()
+    before = _comments_snapshot(db)
+
+    _set_deleted(db, tid, "2026-11-17 10:00:00")
+    d = comments.list_recent(db)
+    assert on_tx["id"] not in feed_ids(), _HIDDEN_MSG
+    assert d["total"] == 1 and d["by_kind"] == {"note": 1}, _HIDDEN_MSG
+    assert comments.list_recent(db, kind="correction")["total"] == 0, _HIDDEN_MSG
+    assert comments.list_for(db, "transcription", tid) == [], _HIDDEN_MSG
+    assert on_tx["id"] not in search_ids(), _HIDDEN_MSG
+    assert on_tx["id"] not in search_ids(scope=[tid]), _HIDDEN_MSG
+    assert on_tx["id"] not in attached_ids(), _HIDDEN_MSG
+    # A comment on a non-transcription target stays visible.
+    assert on_media["id"] in feed_ids()
+    assert on_media["id"] in search_ids()
+    assert _comments_snapshot(db) == before
+
+    _set_deleted(db, tid, None)
+    visible_everywhere()
+    assert on_media["id"] in feed_ids()
+    assert _comments_snapshot(db) == before
+
+
+_PURGED_MSG = "comment of a purged transcription is listed"
+
+
+def test_comment_of_purged_transcription_stays_hidden(db):
+    """After the grace purge removes the transcription row, its comment must not come
+    back into the feed as "transcription #N"; a comment on another target stays."""
+    import time
+    from app.services import retention
+    tid = _add_tx(db, "Розмова про бюджет")
+    on_tx = comments.create(db, "transcription", tid, "насправді бюджет 12 тисяч",
+                            kind="correction")
+    live = comments.create(db, "recording_session", "rec_p", "жива", source="live")
+    _set_deleted(db, tid, time.time() - 999999)
+    before = _comments_snapshot(db)
+
+    stats = retention.purge_soft_deleted(db, grace_days=7)
+    assert stats["transcriptions_purged"] == 1
+
+    d = comments.list_recent(db)
+    ids = {c["id"] for c in d["comments"]}
+    assert on_tx["id"] not in ids, _PURGED_MSG
+    assert d["total"] == 1 and d["by_kind"] == {"note": 1}, _PURGED_MSG
+    assert comments.list_for(db, "transcription", tid) == [], _PURGED_MSG
+    assert live["id"] in ids
+    # The filter writes nothing: the comment row itself is untouched.
+    assert _comments_snapshot(db) == before

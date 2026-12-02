@@ -287,7 +287,106 @@ def test_patch_category_shapes_and_codes(client, db, dirs):
         assert (r.status_code, r.get_json()["error_code"]) == (400, "INVALID_ARGUMENT"), bad
 
 
-def test_disable_route(client, db, dirs):
+def test_upsert_agent_cannot_move_chat_out_of_private(client, db, dirs):
+    for target in (dirs["work"], None):
+        r = client.post("/api/telegram/chats", json={"chat_id": -1002, "category_id": target})
+        assert (r.status_code, r.get_json()["error_code"]) == (403, "PRIVATE_CATEGORY_CHANGE"), target
+    assert _chat(db, -1002)["category_id"] == dirs["child"]
+    assert _events(db) == []
+
+
+def test_upsert_agent_cannot_create_or_enable(client, db, dirs):
+    r = client.post("/api/telegram/chats", json={"chat_id": -1005, "enabled": True, "title": "Новий чат"})
+    assert (r.status_code, r.get_json()["error_code"]) == (403, "FORBIDDEN")
+    assert _chat(db, -1005) is None
+    r = client.post("/api/telegram/chats", json={"chat_id": -1004, "enabled": True})
+    assert (r.status_code, r.get_json()["error_code"]) == (403, "FORBIDDEN")
+    assert _chat(db, -1004)["enabled"] == 0
+    r = client.post("/api/telegram/chats", json={"chat_id": -1006, "category_id": dirs["work"]})
+    assert (r.status_code, r.get_json()["error_code"]) == (403, "FORBIDDEN")
+    assert _chat(db, -1006) is None
+
+
+def test_upsert_agent_open_changes_are_journaled(client, db, dirs, approve_dialogs):
+    # turning the chat off is behind the dialog (agent-intake-dialog-1128); the direction is not
+    r = client.post("/api/telegram/chats", json={"chat_id": -1001, "category_id": dirs["other"]})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["category_id"] == dirs["other"]
+    r = client.post("/api/telegram/chats", json={"chat_id": -1001, "enabled": False})
+    assert r.status_code == 200 and r.get_json()["enabled"] == 0
+    row = _chat(db, -1001)
+    assert (row["category_id"], row["enabled"]) == (dirs["other"], 0)
+    assert [(e["kind"], e["source"]) for e in _events(db)] == [("category", "mcp"), ("enabled", "mcp")]
+    assert len(approve_dialogs.calls) == 1
+    r = client.post("/api/telegram/chats", json={"chat_id": -1001, "category_id": 99999})
+    assert (r.status_code, r.get_json()["error_code"]) == (400, "INVALID_ARGUMENT")
+
+
+@pytest.mark.parametrize("field, value", [
+    ("title", "Робочий чат без слова"),
+    ("username", "renamed"),
+    ("chat_type", "channel"),
+], ids=["title", "username", "chat_type"])
+def test_upsert_agent_cannot_rename_chat(client, db, dirs, field, value):
+    before = _chat(db, -1003)
+    r = client.post("/api/telegram/chats",
+                    json={"chat_id": -1003, field: value, "category_id": dirs["work"]})
+    assert r.status_code == 403, r.get_json()
+    body = r.get_json()
+    assert body["error_code"] == "FORBIDDEN"
+    assert body["error"] == telegram_bp_mod.tr("telegram.err.renameUiOnly")
+    assert _chat(db, -1003) == before
+    assert _events(db) == []
+
+
+def test_upsert_agent_same_identity_values_pass(client, db, dirs):
+    r = client.post("/api/telegram/chats", json={
+        "chat_id": -1001, "title": " Робочий чат ", "username": "", "chat_type": None,
+        "category_id": dirs["other"]})
+    assert r.status_code == 200, r.get_json()
+    row = _chat(db, -1001)
+    assert (row["title"], row["username"], row["chat_type"], row["category_id"]) == (
+        "Робочий чат", None, None, dirs["other"])
+
+
+def test_upsert_agent_non_string_identity_is_400(client, db, dirs):
+    before = _chat(db, -1001)
+    r = client.post("/api/telegram/chats", json={"chat_id": -1001, "title": 5, "enabled": False})
+    assert (r.status_code, r.get_json()["error_code"]) == (400, "INVALID_ARGUMENT")
+    assert _chat(db, -1001) == before
+
+
+def test_upsert_ui_token_still_renames(client, db, dirs):
+    r = client.post("/api/telegram/chats", json={
+        "chat_id": -1003, "title": "Чат", "username": "chat", "chat_type": "group"}, headers=UI)
+    assert r.status_code == 200, r.get_json()
+    row = _chat(db, -1003)
+    assert (row["title"], row["username"], row["chat_type"]) == ("Чат", "chat", "group")
+
+
+def test_upsert_ui_token_moves_out_of_private_and_creates(client, db, dirs):
+    r = client.post("/api/telegram/chats", json={"chat_id": -1002, "category_id": dirs["work"]},
+                    headers=UI)
+    assert r.status_code == 200, r.get_json()
+    assert _chat(db, -1002)["category_id"] == dirs["work"]
+    r = client.post("/api/telegram/chats", json={"chat_id": -1005, "enabled": True, "title": "Новий чат"},
+                    headers=UI)
+    assert r.status_code == 200 and _chat(db, -1005)["enabled"] == 1
+    r = client.post("/api/telegram/chats", json={"chat_id": -1004, "enabled": True}, headers=UI)
+    assert r.status_code == 200 and _chat(db, -1004)["enabled"] == 1
+
+
+def test_upsert_agent_is_refused_when_privacy_check_fails(client, db, dirs, monkeypatch):
+    def _boom(*a, **kw):
+        raise privacy.PrivacyError("db down")
+    monkeypatch.setattr(privacy, "category_change_exposes", _boom)
+    r = client.post("/api/telegram/chats", json={"chat_id": -1002, "category_id": dirs["work"]})
+    assert (r.status_code, r.get_json()["error_code"]) == (503, "PRIVACY_CHECK_FAILED")
+    assert _chat(db, -1002)["category_id"] == dirs["child"]
+
+
+def test_disable_route(client, db, dirs, approve_dialogs):
+    # a non-UI disable waits on the owner's dialog (agent-intake-dialog-1128)
     r = client.post("/api/telegram/chats/-1001/disable")
     assert r.status_code == 200
     body = r.get_json()

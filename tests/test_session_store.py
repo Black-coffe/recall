@@ -244,6 +244,51 @@ def test_delete_nonexistent_is_idempotent(store: SessionStore):
     store.delete('rec_never_existed')
 
 
+def _session_with_audio(store: SessionStore, tmp_path: Path, sid: str) -> Path:
+    store.create(sid, 48000, 2)
+    d = tmp_path / sid
+    for name in ('final.mp3', 'mic.pcm', 'mic.wav', 'system.wav'):
+        (d / name).write_bytes(b'\x00' * 64)
+    return d
+
+
+def test_delete_removes_audio_before_the_manifest(store: SessionStore, tmp_path: Path, monkeypatch):
+    """recording-save-cache-1202: rmtree could drop the manifest first and leave audio nobody sees."""
+    import os
+    d = _session_with_audio(store, tmp_path, 'rec_order')
+    real_unlink = os.unlink
+    order: list[str] = []
+
+    def spy(path, *a, **k):
+        order.append(Path(path).name)
+        return real_unlink(path, *a, **k)
+
+    monkeypatch.setattr(os, 'unlink', spy)
+    store.delete('rec_order')
+    assert not d.exists()
+    assert MANIFEST_FILENAME in order
+    assert order[-1] == MANIFEST_FILENAME, order
+
+
+def test_delete_keeps_the_manifest_when_audio_is_locked(store: SessionStore, tmp_path: Path, monkeypatch):
+    """A locked final.mp3 must not end up as a folder of audio without a manifest."""
+    import os
+    d = _session_with_audio(store, tmp_path, 'rec_locked')
+    real_unlink = os.unlink
+
+    def locked(path, *a, **k):
+        if Path(path).name == 'final.mp3':
+            raise PermissionError(13, 'The process cannot access the file', str(path))
+        return real_unlink(path, *a, **k)
+
+    monkeypatch.setattr(os, 'unlink', locked)
+    store.delete('rec_locked')
+    assert (d / 'final.mp3').is_file()
+    assert (d / MANIFEST_FILENAME).is_file()
+    assert not (d / 'mic.pcm').exists()
+    assert store.read('rec_locked')['status'] == 'discarded'
+
+
 # ---------------------------------------------------------------- atomic write
 
 def test_atomic_write_keeps_manifest_valid_on_crash(
@@ -275,6 +320,26 @@ def test_atomic_write_keeps_manifest_valid_on_crash(
     after = store.read('rec_crash')
     assert after['status'] == STATUS_RECORDING  # did not break down to paused
     assert after == pre_crash
+
+
+def test_write_manifest_retries_a_replace_blocked_by_a_reader(store: SessionStore, monkeypatch):
+    """Windows: os.replace fails with WinError 5 while another thread has manifest.json open
+    (2026-11-25 widget call save -> 500). The lock clears in milliseconds: retry, do not fail."""
+    import os
+    store.create('rec_busy', 48000, 2)
+    real_replace = os.replace
+    attempts = {'n': 0}
+
+    def busy_twice(src, dst):
+        attempts['n'] += 1
+        if attempts['n'] <= 2:
+            raise PermissionError(13, 'Access is denied', str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', busy_twice)
+    store.set_name('rec_busy', 'Дзвінок з фондом')
+    assert attempts['n'] == 3
+    assert store.read('rec_busy')['name'] == 'Дзвінок з фондом'
 
 
 def test_atomic_write_concurrent_modify(store: SessionStore):
@@ -520,3 +585,116 @@ def test_stream_source_defaults_to_all_on_pre_spec_manifest(store: SessionStore)
     assert SessionStore.stream_source(mf, STREAM_SYSTEM) == {
         'mode': 'all', 'apps': [], 'device_index': None}
     assert SessionStore.stream_source({}, STREAM_SYSTEM)['mode'] == 'all'
+
+
+# ---------------------------------------------------------------- owner guard
+# recording-recovery-live-guard-01: boot recovery of another live app.py (or a
+# test importing it) must not finalize a session its owner process still writes.
+
+import os
+import subprocess
+import sys
+
+import psutil
+
+
+def _set_owner(store: SessionStore, sid: str, owner) -> None:
+    def _m(mf: dict) -> None:
+        if owner is None:
+            mf.pop('owner', None)
+        else:
+            mf['owner'] = owner
+    store.modify(sid, _m)
+
+
+@pytest.fixture
+def live_owner():
+    """Owner dict of a sleeping child process this test starts and kills."""
+    proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
+    try:
+        yield {'pid': proc.pid, 'started': psutil.Process(proc.pid).create_time()}
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, '-c', 'pass'])
+    proc.wait()
+    return proc.pid
+
+
+def test_create_records_owner_process(store: SessionStore):
+    mf = store.create('rec_own', 48000, 2)
+    assert mf['owner']['pid'] == os.getpid()
+    assert abs(mf['owner']['started'] - psutil.Process().create_time()) < 1
+    assert store.read('rec_own')['owner']['pid'] == os.getpid()
+
+
+def test_list_orphaned_skips_session_of_live_other_process(store: SessionStore, live_owner):
+    store.create('rec_live', 48000, 2)
+    _set_owner(store, 'rec_live', live_owner)
+    assert 'rec_live' not in {m['session_id'] for m in store.list_orphaned()}
+
+
+def test_list_orphaned_lists_dead_reused_and_ownerless(store: SessionStore, live_owner):
+    store.create('rec_dead', 48000, 2)
+    _set_owner(store, 'rec_dead', {'pid': _dead_pid(), 'started': 1.0})
+    store.create('rec_reused', 48000, 2)
+    reused = dict(live_owner)
+    reused['started'] += 3600
+    _set_owner(store, 'rec_reused', reused)
+    store.create('rec_legacy', 48000, 2)
+    _set_owner(store, 'rec_legacy', None)
+    store.create('rec_mine', 48000, 2)  # this process: boot recovery runs before any recording
+
+    orphans = {m['session_id'] for m in store.list_orphaned()}
+    assert orphans == {'rec_dead', 'rec_reused', 'rec_legacy', 'rec_mine'}
+
+
+def test_list_orphaned_psutil_error_counts_as_dead(store: SessionStore, monkeypatch, caplog,
+                                                   live_owner):
+    from app.services.recording import session_store as ss
+
+    store.create('rec_err', 48000, 2)
+    _set_owner(store, 'rec_err', live_owner)
+
+    def _boom(pid):
+        raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(ss.psutil, 'Process', _boom)
+    with caplog.at_level('WARNING', logger=ss.logger.name):
+        orphans = {m['session_id'] for m in store.list_orphaned()}
+    assert orphans == {'rec_err'}
+    assert 'rec_err' in caplog.text
+
+
+def test_create_survives_psutil_error(store: SessionStore, monkeypatch, caplog):
+    from app.services.recording import session_store as ss
+
+    def _boom(*_a, **_k):
+        raise psutil.AccessDenied(os.getpid())
+
+    monkeypatch.setattr(ss.psutil, 'Process', _boom)
+    with caplog.at_level('WARNING', logger=ss.logger.name):
+        mf = store.create('rec_noowner', 48000, 2)
+    assert 'owner' not in mf
+    assert 'owner' not in store.read('rec_noowner')
+    assert 'rec_noowner' in caplog.text
+
+
+def test_create_survives_create_time_error(store: SessionStore, monkeypatch, caplog):
+    from app.services.recording import session_store as ss
+
+    class _Proc:
+        pid = os.getpid()
+
+        def create_time(self):
+            raise psutil.AccessDenied(self.pid)
+
+    monkeypatch.setattr(ss.psutil, 'Process', lambda *_a, **_k: _Proc())
+    with caplog.at_level('WARNING', logger=ss.logger.name):
+        mf = store.create('rec_noctime', 48000, 2)
+    assert 'owner' not in mf
+    assert 'owner' not in store.read('rec_noctime')
+    assert 'rec_noctime' in caplog.text

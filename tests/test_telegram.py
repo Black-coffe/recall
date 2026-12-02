@@ -18,9 +18,13 @@ from flask import Flask
 import telegram_common
 import telegram_listener as L
 from app.blueprints import telegram as tg
+from app.core import auth
 from app.db.connection import get_db_connection
 from app.db.migrations import init_database
 from app.services import telegram_link_repair as link_repair
+
+# POST /api/telegram/chats creates and enables chats only for the web UI token (privacy-whole-1128 S3).
+UI = {auth.UI_TOKEN_HEADER: auth.ui_token()}
 
 
 def _msg(**kw):
@@ -243,18 +247,20 @@ class TestChatsEndpoints:
     def test_upsert_and_partial_update(self, tg_app):
         c = tg_app.test_client()
         r = c.post("/api/telegram/chats", json={
-            "chat_id": -100123, "enabled": True, "title": "Fund", "chat_type": "group"}).get_json()
+            "chat_id": -100123, "enabled": True, "title": "Fund", "chat_type": "group"},
+            headers=UI).get_json()
         assert r["success"] and r["enabled"] == 1
         # partial update: only category → enabled is NOT reset
-        r2 = c.post("/api/telegram/chats", json={"chat_id": -100123, "category_id": None}).get_json()
+        r2 = c.post("/api/telegram/chats", json={"chat_id": -100123, "category_id": None},
+                    headers=UI).get_json()
         assert r2["enabled"] == 1
         rows = c.get("/api/telegram/chats").get_json()["chats"]
         assert len(rows) == 1 and rows[0]["title"] == "Fund"
 
     def test_disable(self, tg_app):
         c = tg_app.test_client()
-        c.post("/api/telegram/chats", json={"chat_id": -1, "enabled": True})
-        r = c.post("/api/telegram/chats", json={"chat_id": -1, "enabled": False}).get_json()
+        c.post("/api/telegram/chats", json={"chat_id": -1, "enabled": True}, headers=UI)
+        r = c.post("/api/telegram/chats", json={"chat_id": -1, "enabled": False}, headers=UI).get_json()
         assert r["enabled"] == 0
 
     def test_missing_chat_id(self, tg_app):
@@ -292,7 +298,8 @@ class TestChatsToggleEndpoint:
         c = tg_app.test_client()
         hdr = {"X-Telegram-Token": "testtoken"}
         # first the UI binds a direction
-        c.post("/api/telegram/chats", json={"chat_id": -5, "enabled": True, "category_id": 3})
+        c.post("/api/telegram/chats", json={"chat_id": -5, "enabled": True, "category_id": 3},
+               headers=UI)
         # then the CLI disables the chat
         c.post("/api/telegram/chats/toggle",
               json={"chat_id": -5, "enabled": False, "title": "X"}, headers=hdr)

@@ -60,7 +60,10 @@ def test_retranscribe_refusal_passes_through(api):
     assert out["error_code"] == "MODEL_NOT_INSTALLED" and out["ok"] is False
 
 
-def test_transcript_versions_list_and_one(api):
+def test_transcript_versions_list_and_one(api, tmp_path, monkeypatch):
+    from app.db.migrations import init_database
+    init_database(str(tmp_path / "v.db"))       # the private-record check reads DB_PATH
+    monkeypatch.setattr(m, "DB_PATH", str(tmp_path / "v.db"))
     calls, replies = api
     replies["/api/history/5/versions"] = {"success": True, "active_version_id": None,
                                           "running_job_id": None, "versions": []}

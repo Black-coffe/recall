@@ -34,11 +34,41 @@ logger = logging.getLogger(__name__)
 MASK = '[🔒 секрет]'
 BOX_MASK = '🔒'
 
-# The label after which the value follows on the same line. "pass" only as a whole word.
+# The label after which the value follows on the same line. A label ends at a word boundary:
+# the OCR word is either the label alone, or the label + ":"/"=" + an inline value. Without
+# that, "tokens" was read as label "token" + value "s", and every "s" on the frame was masked.
+# It starts at the word start or at an identifier segment ("DB_PASSWORD", "x-token",
+# "config.secret"), so env-style names are still caught while "Spin", "passport" are not.
 _LABEL = re.compile(
-    r'^(?:пароль|пароля|password|passwd|passphrase|pass|pwd|pin|пін|пин|token|токен|secret|'
-    r'секрет|api[-_ ]?key|apikey|access[-_]?key|secret[-_]?key|ключ|client[-_]?secret)'
-    r'\s*[:=]?\s*(?P<rest>.*)$', re.IGNORECASE)
+    r'^(?:[\w.\-]*[_.\-])?(?P<label>пароль|пароля|password|passwd|passphrase|pass|pwd|pin|пін|пин|token|токен|'
+    r'secret|секрет|api[-_ ]?key|apikey|access[-_]?key|secret[-_]?key|ключ|client[-_]?secret)'
+    r'(?:\s*[:=]\s*(?P<rest>.*))?$', re.IGNORECASE)
+
+# Characters that never make a secret on their own (a value of only these is OCR junk).
+_JUNK_CHARS = set('.,;:!?-—–…·\'"`()[]{}«»|/\\')
+_MIN_VALUE_LEN = 2
+# Values shorter than this are masked only as whole tokens (false positives live there);
+# longer ones are replaced everywhere so a secret glued to other OCR text is still hidden.
+_WHOLE_TOKEN_BELOW = 6
+# A bare «Pin» with no ":"/"=" is a common UI word («Pin message»); its next word is taken as a
+# value only when it looks like a PIN.
+_SHORT_LABELS = ('pin', 'пін', 'пин')
+_PIN_VALUE = re.compile(r'\d')                 # any word with a digit: «123», «12ab»
+# «pin» in free text: a standalone word («pin:», «DB_PIN=»), after a lower-to-upper case boundary
+# («userPin», «cardPIN»), the tail of an all-lowercase or capitalised identifier («newpin»,
+# «Newpin»), or the tail of an all-caps one («USERPIN»). A capitalised word with a single
+# letter before «pin» («Spin: 5») matches none of them. Any other letter/digit prefix glued to
+# «pin» in any case counts when «:»/«=» follows directly («USERPin:», «SIM1PIN=»); the single
+# capital + lowercase «pin» shape («Spin:») is still excluded.
+_GLUED_PIN = r'(?<![^\W_])(?![A-Z]pin[:=])[A-Za-z0-9]+(?i:pin)(?=[:=])'
+_TEXT_PIN = (r'(?<![^\W_])(?i:pin)|(?<=[a-z])P(?i:in)|(?<![^\W_])[A-Z]?[a-z]+pin'
+             r'|(?<![^\W_])[A-Z]+PIN|' + _GLUED_PIN)
+# The word path for the same glued label: the OCR word carries the separator («SIM1PIN:»),
+# with the value inline or in the next word.
+_GLUED_PIN_WORD = re.compile(r'^(?P<label>' + _GLUED_PIN + r')[:=]\s*(?P<rest>.*)$')
+_TEXT_LABEL = re.compile(
+    r'(' + _TEXT_PIN + r'|(?i:пароль|password|passwd|pwd|token|токен|secret|api[-_ ]?key|ключ))'
+    r'\s*[:=]\s*(\S+)')
 
 _TOKEN_PATTERNS: list[tuple[str, re.Pattern]] = [
     ('anthropic_key', re.compile(r'sk-ant-[A-Za-z0-9_\-]{10,}')),
@@ -69,6 +99,13 @@ def _is_masked(v: str) -> bool:
     v = (v or '').strip()
     return (not v or '🔒' in v or v in ('секрет]', 'секрет')
             or set(v) <= set('[]'))              # a fragment of the mask «]» after splitting into words
+
+
+def _is_junk(v: str) -> bool:
+    """A labeled value too short or made only of punctuation: a comma or a lone letter
+    after a label is OCR noise, and masking it would eat that character all over the text."""
+    v = (v or '').strip()
+    return len(v) < _MIN_VALUE_LEN or set(v) <= _JUNK_CHARS
 
 
 def _high_entropy(w: str) -> bool:
@@ -105,22 +142,27 @@ def scan(words: list) -> list[Secret]:
         if kind:
             found[i] = Secret(kind, w, i)
             continue
-        m = _LABEL.match(w)
+        m = _LABEL.match(w) or _GLUED_PIN_WORD.match(w)
         if not m:
             continue
-        rest = m.group('rest').strip(' :=')
-        if rest and _is_masked(rest):
+        rest = (m.group('rest') or '').strip(' :=')
+        if rest and (_is_masked(rest) or _is_junk(rest)):
             continue
         if rest:                                    # «password=hunter2» as one word
             found[i] = Secret('labeled', rest, i)
             continue
         # the value is the next word on the same line (skip lone «:»/«=»)
+        has_sep = m.group('rest') is not None
         j = i + 1
         while j < len(words) and str(words[j][4]).strip() in (':', '=', '-', '—'):
+            has_sep = has_sep or str(words[j][4]).strip() in (':', '=')
             j += 1
         if j < len(words) and _same_line(box, words[j]):
             val = str(words[j][4]).strip()
-            if val and j not in found and not _is_masked(val):
+            if (not has_sep and m.group('label').lower() in _SHORT_LABELS
+                    and not _PIN_VALUE.search(val)):
+                continue
+            if val and j not in found and not _is_masked(val) and not _is_junk(val):
                 found[j] = Secret('labeled', val, j)
     return [found[k] for k in sorted(found)]
 
@@ -129,10 +171,11 @@ def scan_text(text: str) -> list[Secret]:
     """The same for free text (a frame description): tokens + «label: value» in a line."""
     out: list[Secret] = []
     for line in (text or '').splitlines():
-        for m in re.finditer(r'(?i)(пароль|password|passwd|pwd|pin|token|токен|secret|api[-_ ]?key|ключ)'
-                             r'\s*[:=]\s*(\S+)', line):
+        # Only the short «pin» needs a boundary (see _TEXT_PIN); the others may be glued
+        # to a prefix («dbPassword=», «accessToken:») and still mark a secret.
+        for m in _TEXT_LABEL.finditer(line):
             val = m.group(2).strip('.,;')
-            if not _is_masked(val):
+            if not _is_masked(val) and not _is_junk(val):
                 out.append(Secret('labeled', val))
         for tok in line.split():
             tok = tok.strip('.,;()[]«»"\'')
@@ -161,11 +204,22 @@ def scan_all(text: str, words: list) -> list[Secret]:
 
 
 def mask_text(text: Optional[str], secrets: list[Secret]) -> Optional[str]:
-    """Replace every secret value with MASK (longer ones first)."""
+    """Replace every secret value with MASK (longer ones first). A short value (under
+    ``_WHOLE_TOKEN_BELOW`` chars) is replaced only where it stands as its own token: PIN «12» is
+    masked, the «12» inside «1234» is not. A longer value is replaced everywhere, even glued to
+    neighbouring OCR text: an error goes toward hiding."""
     if not text:
         return text
     for v in sorted({s.value for s in secrets if s.value}, key=len, reverse=True):
-        text = text.replace(v, MASK)
+        if len(v) >= _WHOLE_TOKEN_BELOW:
+            text = text.replace(v, MASK)
+            continue
+        pat = re.escape(v)
+        if re.match(r'\w', v[0]):
+            pat = r'(?<!\w)' + pat
+        if re.match(r'\w', v[-1]):
+            pat += r'(?!\w)'
+        text = re.sub(pat, lambda _m: MASK, text)
     return text
 
 

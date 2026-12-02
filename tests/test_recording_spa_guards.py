@@ -90,7 +90,7 @@ def test_pause_resume_catch_reads_state():
 
 
 def test_sw_version_bumped():
-    assert "const VERSION = 'recall-v103';" in SW_JS.read_text(encoding="utf-8")
+    assert "const VERSION = 'recall-v105';" in SW_JS.read_text(encoding="utf-8")
 
 
 # ---- wave4-client-calls-07: consent line, "What did I miss", the started plate ----
@@ -116,3 +116,18 @@ def test_started_plate_reads_consent_reminder():
     start = src.index("function showCallPrompt(")
     body = src[start:src.index("\n    }\n", start)]
     assert "consent_reminder" in body and "'core.call.consent'" in body
+
+
+# ---- recording-save-cache-1202 S3: a new service worker reloads an idle page by itself ----
+
+def test_controllerchange_reloads_only_an_idle_page():
+    src = _src()
+    init = _fn_body(src, "function initServiceWorker(")
+    assert "hadController" in init, "the first-ever claim of a fresh tab must not reload it"
+    cc = init[init.index("'controllerchange'"):]
+    assert "pageIsIdle()" in cc and "reloadForUpdate()" in cc
+    assert "window.location.reload()" in _fn_body(src, "function reloadForUpdate(")
+    assert "swUpdateRequested" not in src, "the reload no longer waits for a toast click"
+    idle = _fn_body(src, "function pageIsIdle(")
+    for guard in ("recCount", "'/record'", ".rc-modal-ov", "isContentEditable"):
+        assert guard in idle, guard

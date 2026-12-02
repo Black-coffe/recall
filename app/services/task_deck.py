@@ -25,7 +25,8 @@ KINDS = ("proposal", "overdue", "stuck")
 POSTPONE_DAYS = (1, 7, 30)
 _POSTPONES = tuple(f"postpone:{n}" for n in POSTPONE_DAYS)
 ACTIONS = {
-    "proposal": ("approve", "reject", *_POSTPONES, "skip"),
+    # `done` on a proposal: the task was already done, so it closes without approve first.
+    "proposal": ("approve", "reject", "done", *_POSTPONES, "skip"),
     "overdue": ("done", "cancelled", *_POSTPONES, "skip"),
     "stuck": ("done", "cancelled", *_POSTPONES, "skip"),
 }
@@ -162,9 +163,16 @@ def _pick(conn, live: list[dict], proposals: list[dict], exclude: frozenset,
         if usable(row) and n_live < LIVE_MAX:
             chosen.append((row["id"], row["kind"]))
             n_live += 1
+    fresh, back = [], []
     for row in proposals:
-        if usable(row) and len(chosen) < DECK_SIZE:
-            chosen.append((row["id"], "proposal"))
+        if usable(row):
+            (back if row.get("backlog") else fresh).append(row["id"])
+    # Backlog proposals (tg-passes-pulse-1128 S4) take at most BACKLOG_SLOTS of a batch and
+    # come after the fresh ones; with none, the fresh ones fill the batch.
+    room = max(DECK_SIZE - len(chosen), 0)
+    n_back = min(commitments.BACKLOG_SLOTS, len(back), room)
+    n_fresh = min(len(fresh), room - n_back)
+    chosen += [(i, "proposal") for i in fresh[:n_fresh] + back[:n_back]]
     return chosen, quote_hidden
 
 

@@ -39,6 +39,8 @@
     }
 
     let listEl = null, state = null, _models = null, cats = null;
+    // For refresh(): the mounted ctx and what the list and the ask block show now.
+    let curCtx = null, lastKey = null, askKey = null;
     // Phase 21: background transcription status. activeIds — ids of records that are being
     // transcribed right now (from /api/transcribe/active); lastActive — the last snapshot
     // (to mark freshly rendered rows right after load).
@@ -78,6 +80,7 @@
             page: parseInt(ctx.query.page, 10) || 1,
         };
         loadModels();
+        curCtx = ctx; lastKey = null; askKey = null;
 
         const catOpts = UI.catOptions(state.category_id, { first: 'all' });
         const tagSel = UI.tagOptions ? UI.tagOptions(state.tags) : '<select multiple class="rc-select rc-select--sm" disabled></select>';
@@ -142,13 +145,19 @@
 
     // recording-autosave: recordings the autosave could not file ask for a direction here,
     // one click on a k-NN candidate or a pick from the full list.
-    async function loadAsk(ctx) {
+    async function loadAsk(ctx, quiet) {
         const box = ctx.mount.querySelector('#rcAudAsk');
         if (!box) return;
         let items = [];
         try { const r = await R.api.get('/api/recordings/uncategorized'); items = (r && r.items) || []; }
-        catch (_) { items = []; }
+        catch (err) {
+            if (quiet) { console.warn('[audio] ask refresh failed:', err && err.message); return; }
+            items = [];
+        }
         if (!ctx.isCurrent()) return;
+        const key = JSON.stringify([items, (R.state.categories || {}).list || []]);
+        if (quiet && key === askKey) return;
+        askKey = key;
         box.innerHTML = items.map(it => `
             <div class="rc-recwarn rc-recwarn--ask" data-ask="${it.transcription_id}">
                 <span><i class="fa-solid fa-folder-open"></i> ${U.esc(T('library.aud.ask.text', { title: it.title || '' }))}</span>
@@ -204,11 +213,15 @@
         sb.innerHTML = src + trChip;
     }
 
-    async function load(ctx) {
+    // quiet = the archive changed under the open page (refresh()): no skeleton, and the rows
+    // are repainted only when the answer or the category names differ from what is shown.
+    async function load(ctx, quiet) {
         if (!listEl) return;
-        listEl.innerHTML = UI.skeletonList(6);
         const pagerEl = ctx.mount.querySelector('#rcAudPager');
-        if (pagerEl) pagerEl.innerHTML = '';
+        if (!quiet) {
+            listEl.innerHTML = UI.skeletonList(6);
+            if (pagerEl) pagerEl.innerHTML = '';
+        }
         try {
             const data = await R.api.audioDownloads({
                 page: state.page, per_page: PER_PAGE,
@@ -220,7 +233,10 @@
                 until: state.until || undefined,
                 transcribed: state.transcribed === '0' ? '0' : undefined,
             });
-            if (!ctx.isCurrent()) return;
+            if (!ctx.isCurrent() || !listEl) return;
+            const key = JSON.stringify([data, (R.state.categories || {}).list || []]);
+            if (quiet && (key === lastKey || rowPanelOpen())) return;
+            lastKey = key;
             renderChips(data.counts);
             const rows = data.downloads || [];
             if (!rows.length) {
@@ -255,8 +271,29 @@
                     b.addEventListener('click', () => { state.page = parseInt(b.dataset.page, 10); sync(); load(ctx); window.scrollTo(0, 0); }));
             }
         } catch (err) {
-            if (ctx.isCurrent()) listEl.innerHTML = UI.error(err && err.message);
+            if (!ctx.isCurrent() || !listEl) return;
+            if (quiet) { console.warn('[audio] refresh failed:', err && err.message); return; }
+            listEl.innerHTML = UI.error(err && err.message);
         }
+    }
+
+    // An open per-row transcribe panel is the owner's choice in progress: no redraw under it.
+    function rowPanelOpen() {
+        return !!(listEl && listEl.querySelector('.rc-aud__run:not([hidden])'));
+    }
+
+    // The archive changed (shell data watch): new options in the category filter, then the
+    // ask block and the list reloaded in place.
+    async function refresh() {
+        const ctx = curCtx;
+        if (!ctx || !ctx.isCurrent() || !listEl || rowPanelOpen()) return;
+        cats = R.state.categories || await UI.loadCategories();
+        const catSel = ctx.mount.querySelector('#rcAudCat');
+        if (catSel && document.activeElement !== catSel) {
+            catSel.innerHTML = UI.catOptions(state.category_id, { first: 'all' });
+            catSel.value = state.category_id;
+        }
+        await Promise.all([loadAsk(ctx, true), load(ctx, true)]);
     }
 
     // ---- background transcription status (poll /api/transcribe/active) --------
@@ -573,7 +610,9 @@
 
     R.views.audio = {
         render,
+        refresh,
         destroy() {
+            curCtx = null; lastKey = null; askKey = null;
             stopPolling();
             rtStops.forEach(f => f()); rtStops = []; rtRunning = new Map();
             activeIds = new Set(); lastActive = [];

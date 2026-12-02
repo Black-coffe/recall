@@ -13,6 +13,7 @@ Run:  .venv/Scripts/python.exe test_copilot_dispatcher.py
 """
 from __future__ import annotations
 
+import os
 import sys
 
 try:
@@ -560,9 +561,14 @@ def test_api_disabled():
 
 def test_multivote_verify():
     print("\nK. Multi-vote verification (real Escalator + fake client)")
+    import tempfile
+    from app.db.migrations import init_database
     from app.services.copilot.escalate import Escalator
+    # the escalator checks archive evidence for private records (privacy-whole-1128): a real empty DB
+    db = os.path.join(tempfile.mkdtemp(), "esc.db")
+    init_database(db)
     client = FakeAnthropic(["real", "refuted", "real"])  # 2:1 → real
-    esc = Escalator(client_factory=lambda: client)
+    esc = Escalator(client_factory=lambda: client, db_path=db)
     ins = {"kind": "contradiction", "text": "40k vs 60k", "evidence_chunk_ids": [101]}
     chunks = [{"chunk_id": 101, "source_name": "Дзвінок", "meeting_date": "2026-05-12",
                "text": "бюджет 40k"}]
@@ -572,7 +578,7 @@ def test_multivote_verify():
     check(v["tokens_in"] == 300 and v["tokens_out"] == 60, "token accounting is summed across votes")
 
     client2 = FakeAnthropic(["refuted", "real", "refuted"])  # 2:1 → refuted
-    esc2 = Escalator(client_factory=lambda: client2)
+    esc2 = Escalator(client_factory=lambda: client2, db_path=db)
     v2 = esc2.verify(insight=ins, evidence_chunks=chunks, votes=3)
     check(v2["verdict"] == "refuted", "majority verdict = refuted (2 of 3)")
 

@@ -1,6 +1,6 @@
 # services — `app/services/*` (hub)
 
-last-verified: 2026-11-12 (4.47.0 doc-visuals pointers; 4.45.1 rerank max_length, archive_grep seam note in services-retrieval); 2026-11-09 (4.42.0 google-* pointers; 4.41.0: `day_digest.py` + `privacy.filter_day` in services-calendar); 2026-11-02 (4.40.0 tg-deck-more: pipes-bot pointer); 2026-11-02 (4.39.0 pipes-bot pointers); 2026-10-28 (4.35.0: task_proposals in services-enrichment; `task_proposals` pipe in services-pipes-bot)
+last-verified: 2026-11-18 (4.51.0 pointers); 2026-11-12 (4.47.0 doc-visuals pointers; 4.45.1 rerank max_length, archive_grep seam note in services-retrieval); 2026-11-09 (4.42.0 google-* pointers; 4.41.0: `day_digest.py` + `privacy.filter_day` in services-calendar); 2026-11-02 (4.40.0 tg-deck-more: pipes-bot pointer); 2026-11-02 (4.39.0 pipes-bot pointers); 2026-10-28 (4.35.0: task_proposals in services-enrichment; `task_proposals` pipe in services-pipes-bot)
 
 Business logic outside HTTP. The map is split into slices of ≤80 lines; this file is only an index.
 Language (4.17.0): service code, comments, docstrings and logs are English (`.claude/rules/code-language.md`, guard
@@ -20,8 +20,9 @@ Separate map files: [copilot.md](copilot.md), [recording.md](recording.md).
 - [services-taxonomy.md](services-taxonomy.md) — `categories`: direction→project tree, tags, filters, `resolve_node`.
 - [services-embeddings.md](services-embeddings.md) — `embeddings` (chunks, prefixes, epochs), `reembed`, `summaries`.
 - [services-retrieval.md](services-retrieval.md) — `retrieval` (RRF, rewrite, explain, thread context), `archive_grep`,
-  `reranker`, `rag` (Ask Archive), `query_rewrite`, `categorize`.
+  `reranker`, `rag` (Ask Archive), `query_rewrite`, `categorize`; 4.51.0 `comment_filters.live_target_clause` (stdlib-only, one rule hiding comments of a trashed/purged record; used by `comments`, `retrieval`, MCP `list_comments`).
 - [services-enrichment.md](services-enrichment.md) — `enrichment`, `document_parser`, `text_polishing`, `research`,
+  4.51.0 entity rollups skip trashed links (`recompute_entities_for_transcriptions`, CLI `recount-entities`),
   `commitments` (deadlines, digests, `apply_action`, 4.35.0 proposal status machine), `task_proposals` (4.35.0), `scope`; 4.47.0 `document_parser` tables/charts (`PARSER_VERSION=2`).
 - [services-telegram.md](services-telegram.md) — `tg_threads`, `tg_chat_context`, `tg_tasks`, `tg_questions`, `telegram_chats` (journaled chat direction/enable changes, undo; 4.31.0).
 - [services-mail.md](services-mail.md) — Gmail ingest (4.18.0): `mail_accounts` (keyring, `connect_account`), `mail_imap` (read-only),

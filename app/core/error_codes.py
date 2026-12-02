@@ -2,7 +2,9 @@
 
 Stdlib only, so the MCP process can import it without pulling Flask. The table does not force
 a route to use the canonical status; `tests/test_error_codes.py` only checks that every
-`error_code` literal in the MCP server, the blueprints and the auth gate is a key here.
+`error_code` literal in the MCP server, the blueprints and the auth gate is a key here, and so is
+every code built at runtime there and in `job_queue` (a variable, an exception's `.code`, a
+mapping lookup, `code_for_status`).
 """
 from __future__ import annotations
 
@@ -75,6 +77,7 @@ ERROR_CODES: dict[str, int] = {
     "BAD_FLAG": 400,
     "BAD_CATEGORY": 400,
     "PRIVATE_CATEGORY_CHANGE": 403,
+    "PRIVATE_RECORD": 403,  # privacy-whole-1128: a private record is not sent to Claude
     "BAD_ACCOUNT": 400,
     "BAD_MONTHS": 400,
     "MAIL_POLLER_OFF": 503,
@@ -109,6 +112,8 @@ ERROR_CODES: dict[str, int] = {
     # live-video-frames: frames of a recording that is still running
     "PAST_LIVE_EDGE": 409,
     "NOT_RECORDED": 404,
+    # video timeline: TimelineError of a recording not cut yet (`_TIMELINE_STATUS` in transcription.py)
+    "NOT_ANALYZED": 409,
     # mcp-telegram-automation: Telegram chats, pipes on demand
     "LISTENER_OFFLINE": 503,
     "COOLDOWN": 429,

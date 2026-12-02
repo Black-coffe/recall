@@ -396,6 +396,14 @@ MESSAGES: dict = {
         "uk": "Переносити чат із приватного напрямку в неприватний тут заборонено",
         "en": "Moving a chat out of a private direction is refused here",
     },
+    "telegram.err.renameUiOnly": {
+        "uk": "Змінити назву, юзернейм або тип чату може лише вебінтерфейс",
+        "en": "Only the web UI can change a chat's title, username or type",
+    },
+    "telegram.err.useEnable": {
+        "uk": "Додати або увімкнути чат тут може лише вебінтерфейс; агенту — /enable з підтвердженням",
+        "en": "Only the web UI can add or enable a chat here; an agent uses /enable with approval",
+    },
     "telegram.err.listenerOffline": {
         "uk": "Слухач Telegram не відповідає: без нього новий чат не знайти",
         "en": "The Telegram listener does not answer: a new chat cannot be found without it",

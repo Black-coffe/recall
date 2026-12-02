@@ -135,3 +135,47 @@ def test_system_status_sections(monkeypatch):
 def test_system_status_passes_a_real_error_through(monkeypatch):
     monkeypatch.setattr(m, "_api", lambda *a, **k: {"ok": False, "error_code": "APP_UNREACHABLE", "error": "x"})
     assert m.system_status("hardware")["error_code"] == "APP_UNREACHABLE"
+
+
+# agent-intake-dialog-1128: the intake-narrowing paths of W tools go through `_gated`, so a gate
+# refusal reaches the agent with the hint; widening paths stay plain writes.
+
+@pytest.fixture
+def gated(monkeypatch):
+    seen = []
+
+    def fake_gated(tool, method, path, body=None, timeout=90.0, extra_headers=None):
+        seen.append((tool, method, path, body))
+        return {"ok": False, "error_code": "APPROVAL_DENIED", "error": "no", "hint": m._GATE_NOTE}
+
+    monkeypatch.setattr(m, "_gated", fake_gated)
+    monkeypatch.setattr(m, "_WRITE_DISABLED", False)
+    return seen
+
+
+@pytest.mark.parametrize("call, expected", [
+    (lambda: m.mailbox("label_set", label_id=7, enabled=False),
+     ("mailbox", "PATCH", "/api/mail/labels/7", {"enabled": False})),
+    (lambda: m.settings("set", key="copilot_enabled", value=False),
+     ("settings", "POST", "/api/settings/copilot/toggle", {"enabled": False})),
+    (lambda: m.telegram("disable_chat", -1001),
+     ("telegram", "POST", "/api/telegram/chats/-1001/disable", {})),
+    (lambda: m.recording("pause", session_id="rec_a1"),
+     ("recording", "POST", "/api/recording/rec_a1/pause", {})),
+    (lambda: m.recording("retarget", session_id="rec_a1", system_mode="include", system_apps=["zoom.exe"]),
+     ("recording", "POST", "/api/recording/rec_a1/system-source", {"mode": "include", "apps": ["zoom.exe"]})),
+], ids=["mail-folder-off", "copilot-off", "chat-disable", "pause", "retarget"])
+def test_narrowing_paths_go_through_gated(calls, gated, call, expected):
+    res = call()
+    assert gated == [expected]
+    assert res["error_code"] == "APPROVAL_DENIED" and res["hint"] == m._GATE_NOTE
+    assert calls == []
+
+
+def test_widening_paths_stay_plain_writes(calls, gated):
+    m.mailbox("label_set", label_id=7, enabled=True)
+    m.settings("set", key="copilot_enabled", value=True)
+    m.recording("resume", session_id="rec_a1")
+    assert gated == []
+    assert [c["path"] for c in calls] == ["/api/mail/labels/7", "/api/settings/copilot/toggle",
+                                          "/api/recording/rec_a1/resume"]

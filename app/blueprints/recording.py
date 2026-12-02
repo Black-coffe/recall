@@ -1112,6 +1112,43 @@ def _autosave_cancel(session_id: str, reason: str) -> dict:
         return {}
 
 
+def _autosave_hold(session_id: str, fields: dict) -> None:
+    """Keep the server autosave armed behind a save that asked for a transcript, with what the
+    owner typed (recording-save-cache-1202). The tab starts the transcription; the job skips a
+    recording whose transcription is running or done, so this only acts when the tab could not."""
+    sched = _autosave()
+    if sched is None:
+        return
+    try:
+        sched.hold(session_id, fields)
+    except Exception as e:
+        logger.warning("autosave hold on save %s failed: %s", session_id, e)
+
+
+def _parse_category_id(raw) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip()) or None
+    return None
+
+
+def _existing_category(db_path: str, category_id: int | None) -> int | None:
+    """The id when such a direction exists; a stale id from an old tab must not fail the save."""
+    if category_id is None or not db_path:
+        return None
+    from app.db.connection import get_db_connection
+    try:
+        with get_db_connection(db_path) as conn:
+            row = conn.execute('SELECT id FROM categories WHERE id = ?', (category_id,)).fetchone()
+    except Exception as e:
+        logger.warning("save: direction %s not checked: %s", category_id, e)
+        return None
+    return category_id if row is not None else None
+
+
 def stop_session(session_id: str, name: str | None = None) -> None:
     """Stop the recording + live transcription and copilot of this recording. Shared by
     ``POST /stop`` and the K2 autostop, which calls this from a background thread (without a request
@@ -1202,6 +1239,11 @@ def save_recording(session_id: str):
     Body (JSON):
     - ``name`` (str, optional) — the recording name. If empty —
       manifest.auto_name is used.
+    - ``description`` (str, optional).
+    - ``category_id`` (int|str, optional) — the direction, written on the library row at once so
+      an untranscribed call is found by the direction filter.
+    - ``transcribe`` (bool, default true) — whether the tab transcribes it. True keeps the server
+      autosave armed (held, with the typed fields) as a safety net; false cancels it.
 
     Waits up to ``_SAVE_FINALIZE_DEADLINE_SEC`` seconds for ``status='finalized'``.
     If it did not finish in that time — returns 504. If the session crashed — 500.
@@ -1227,8 +1269,17 @@ def save_recording(session_id: str):
     except ValueError as e:
         return jsonify({'success': False, 'error': str(e)}), 400
 
-    # recording-autosave: the user took the recording - the server must not autosave it too.
-    _autosave_cancel(session_id, 'saved')
+    category_input = _parse_category_id(data.get('category_id'))
+    want_transcript = data.get('transcribe') is not False
+
+    # recording-autosave: a save without a transcript is final, the server must not transcribe
+    # behind it. A save that wants one keeps the autosave armed until a transcript exists: the
+    # tab may die, its /api/transcribe may fail, this request may fail (recording-save-cache-1202).
+    if want_transcript:
+        _autosave_hold(session_id, {'name': name_input, 'description': description_input,
+                                    'category_id': category_input})
+    else:
+        _autosave_cancel(session_id, 'saved')
 
     store = state.recording_service.store
     deadline = time.time() + _SAVE_FINALIZE_DEADLINE_SEC
@@ -1241,6 +1292,11 @@ def save_recording(session_id: str):
                 'success': False, 'error': tr('capture.rec.err.session_not_found'),
                 'error_code': 'NOT_FOUND',
             }), 404
+        except OSError as e:
+            # The manifest is held open by a writer past the store's retries: read again.
+            logger.debug("save %s: manifest busy, retrying: %s", session_id, e)
+            time.sleep(0.4)
+            continue
         status = manifest.get('status')
         if status == STATUS_FINALIZED:
             break
@@ -1269,18 +1325,19 @@ def save_recording(session_id: str):
     name = name_input or manifest.get('name') or manifest.get('auto_name') \
         or f'Запис {session_id[:8]}'
 
-    # Persist the name in the manifest (for recovery scenarios)
+    # Persist the name in the manifest (for recovery scenarios). The library row gets the name
+    # and description directly, so a manifest still locked after the store's retries must not
+    # fail the save (2026-11-25: WinError 5 here was an unhandled 500).
     try:
         store.set_name(session_id, name)
-    except SessionStoreError:
-        pass
+    except (SessionStoreError, OSError) as e:
+        logger.warning("save %s: name not written to the manifest: %s", session_id, e)
     if description_input is not None:
         try:
             store.set_description(session_id, description_input)
-        except SessionStoreError:
-            pass
-        else:
-            manifest['description'] = description_input
+        except (SessionStoreError, OSError) as e:
+            logger.warning("save %s: description not written to the manifest: %s", session_id, e)
+        manifest['description'] = description_input
 
     # Registration in audio_downloads through a shared helper. Idempotent:
     # the server finalize callback may already have auto-registered this recording —
@@ -1288,8 +1345,12 @@ def save_recording(session_id: str):
     # logic is single for both paths (recording/library.py).
     from app.services.recording.library import register_recording
     db_path = current_app.config['DATABASE']
+    reg_kwargs = {'name': name}
+    category_id = _existing_category(db_path, category_input)
+    if category_id is not None:
+        reg_kwargs['category_id'] = category_id
     try:
-        reg = register_recording(db_path, session_id, manifest, name=name)
+        reg = register_recording(db_path, session_id, manifest, **reg_kwargs)
     except Exception as e:
         logger.exception("register_recording failed: %s", e)
         return _internal_error_response('DB_ERROR')
@@ -1314,8 +1375,8 @@ def save_recording(session_id: str):
 
     try:
         store.modify(session_id, _mark_saved)
-    except SessionStoreError:
-        logger.debug("save: could not mark %s as saved", session_id, exc_info=True)
+    except (SessionStoreError, OSError):
+        logger.warning("save: could not mark %s as saved", session_id, exc_info=True)
     already_saved = before.get('saved', False)
     # The tab transcribes it, but only the server files the direction (k-NN after indexing).
     sched = _autosave()

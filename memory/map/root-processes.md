@@ -1,6 +1,6 @@
 # root-processes — telegram_*, mcp_server.py
 
-last-verified: 2026-11-12 (4.46.0: search_archive queries/exclude_chunk_ids); 2026-11-09 (4.41.0: list_calendar_events on shared filter_events only); 2026-11-02 (telegram_listener/login/common and mcp_server.py re-checked against code: symbol line numbers, tool count 98 = 19 direct-DB + 79 proxy; mcp_server.py is 5190+ lines, trust names if lines drift)
+last-verified: 2026-11-18 (4.51.0: list_comments only); 2026-11-12 (4.46.0: search_archive queries/exclude_chunk_ids); 2026-11-09 (4.41.0: list_calendar_events on shared filter_events only); 2026-11-02 (telegram_listener/login/common and mcp_server.py re-checked against code: symbol line numbers, tool count 98 = 19 direct-DB + 79 proxy; mcp_server.py is 5190+ lines, trust names if lines drift)
 
 ## telegram_listener.py
 **Purpose:** a standalone process. Telethon MTProto, listens to monitored chats, pulls media, POSTs to Flask `/api/telegram/ingest`;
@@ -74,6 +74,6 @@ Visual tools go through `_visual_refusal` :2651 (`RECALL_MCP_VISUAL` images|text
 (copied into `~/.claude/skills/`); registrations and hook recipes in `docs/MCP_SETUP.md`, `docs/recipes/hooks.md`.
 **Env:** `RECALL_API_URL`, `RECALL_MCP_PROFILE`, `RECALL_MCP_READONLY`, `RECALL_MCP_KEY` (http only), `RECALL_MCP_DEBUG_LOG`,
 `RECALL_MCP_VISUAL`, `RECALL_PRIVATE_CATEGORIES`, `RECALL_PRIVATE_WORDS_FILE`; `.env` from the script's directory. MCP surface is English (`_set_process_lang()` :109).
-**Gotchas:** ML imports are lazy (a torch/e5 load times out the stdio health check); `error_codes` and `secret_shape` are stdlib-only for the
-same reason. `--transport http` = 127.0.0.1:5060 (`--port` / `MCP_PORT`; `main` :5181) with Bearer `RECALL_MCP_KEY` (refused without a key).
+**Gotchas:** ML imports are lazy (a torch/e5 load times out the stdio health check); `error_codes`, `secret_shape` and `comment_filters` are stdlib-only for the
+same reason. `list_comments` (`:942`) imports `comment_filters.live_target_clause` lazily (`:973`) so comments of a trashed/purged record stay hidden. `--transport http` = 127.0.0.1:5060 (`--port` / `MCP_PORT`; `main` :5181) with Bearer `RECALL_MCP_KEY` (refused without a key).
 `_safe_original_path()` :880 is the anti-traversal check for `get_original_file` :1357.

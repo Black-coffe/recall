@@ -171,8 +171,142 @@ def test_pipeline_masks_everywhere_and_redacts_described_frame(tmp_path, monkeyp
     assert img.getpixel((int(300 * sx), int(110 * sx))) == (0, 0, 0)
 
 
+@pytest.mark.parametrize('text', [
+    'Messages from @general-purpose 1.200 tokens',
+    'Залишилось 5 токены',
+    'ключи від сервера',
+    'passport number',
+    'Secretary of the board',
+    'pinned message',
+    'token, then Settings and Rules.md',
+    'Spin: 5 times',
+])
+def test_ordinary_words_keep_their_letters(text):
+    words = _words(*text.split())
+    found = ss.scan_all(text, words)
+    assert ss.mask_text(text, found) == text, [s.value for s in found]
+
+
+def test_value_masked_only_as_its_own_token():
+    text = 'pin: 12 order 1234 and 12'
+    found = ss.scan_all(text, _words(*text.split()))
+    assert {s.value for s in found} == {'12'}
+    assert ss.mask_text(text, found) == f'pin: {ss.MASK} order 1234 and {ss.MASK}'
+
+
+@pytest.mark.parametrize('tokens', [('Пароль:', ','), ('password=.',), ('token:', 's')])
+def test_junk_values_are_not_secrets(tokens):
+    assert ss.scan(_words(*tokens)) == []
+
+
 def test_symbol_only_password_is_still_masked():
     """Mask idempotence must not disable masking of passwords without letters and digits."""
     found = ss.scan_text('password: !@#$%^&*')
     assert '!@#$%^&*' in {s.value for s in found}
     assert ss.scan(_words('Пароль:', '!@#$%^&*')) != []
+
+
+@pytest.mark.parametrize('text, value', [
+    ('DB_PASSWORD=hunter2', 'hunter2'),
+    ('GITHUB_TOKEN: abc123', 'abc123'),
+    ('api_secret=xyz', 'xyz'),
+    ('export DB_PASSWORD=hunter2 now', 'hunter2'),
+    ('config.secret: s3cr3tval', 's3cr3tval'),
+    ('x-token: abc123', 'abc123'),
+])
+def test_identifier_style_labels_are_masked(text, value):
+    words = _words(*text.split())
+    assert value in {s.value for s in ss.scan(words)}, 'word path'
+    assert value in {s.value for s in ss.scan_text(text)}, 'text path'
+    assert value not in ss.mask_text(text, ss.scan_all(text, words))
+
+
+@pytest.mark.parametrize('tokens, value', [
+    (('DB_PASSWORD', 'hunter2'), 'hunter2'),
+    (('GITHUB_TOKEN:', 'abc123'), 'abc123'),
+])
+def test_identifier_style_bare_label_takes_next_word(tokens, value):
+    assert value in {s.value for s in ss.scan(_words(*tokens))}
+
+
+def test_long_value_masked_even_when_glued_to_text():
+    """Fail closed: a 6+ char secret is replaced everywhere, even inside a longer OCR word."""
+    found = ss.scan_text('password: abcdef123456')
+    assert ss.mask_text('seen xxabcdef123456 here', found) == f'seen xx{ss.MASK} here'
+
+
+def test_short_value_not_masked_inside_longer_number():
+    found = ss.scan_text('pin: 12')
+    assert ss.mask_text('order 1234', found) == 'order 1234'
+
+
+@pytest.mark.parametrize('text, value', [
+    ('dbPassword=hunter2', 'hunter2'),
+    ('userPassword: hunter2', 'hunter2'),
+    ('apiToken: abcdef', 'abcdef'),
+    ('mypassword: hunter2', 'hunter2'),
+    ('authToken = "abc123def"', 'abc123def'),
+    ('accessToken: 3f786850e387550fdab836ed7e6dc881de23001b', '3f786850e387550fdab836ed7e6dc881de23001b'),
+])
+def test_camel_case_and_glued_labels_are_masked(text, value):
+    """Review round 1: a label glued to a prefix (camelCase or lowercase) still masks its value."""
+    found = ss.scan_all(text, _words(*text.split()))
+    assert value not in ss.mask_text(text, found), [s.value for s in found]
+
+
+def test_bare_pin_takes_next_word_only_when_it_looks_like_a_pin():
+    """Review round 1: the Telegram UI word «Pin» before an ordinary word is not a PIN label."""
+    text = 'Pin message for all messages'
+    found = ss.scan_all(text, _words(*text.split()))
+    assert ss.mask_text(text, found) == text, [s.value for s in found]
+
+
+@pytest.mark.parametrize('text, value', [
+    ('PIN 4821', '4821'),
+    ('Пароль hunter2', 'hunter2'),
+])
+def test_bare_label_still_takes_next_word(text, value):
+    found = ss.scan_all(text, _words(*text.split()))
+    assert value not in ss.mask_text(text, found), [s.value for s in found]
+
+
+@pytest.mark.parametrize('text', ['userPin: 4821', 'cardPin=4821', 'newpin: 4821', 'userPIN: 4821'])
+def test_pin_after_camel_case_or_glued_label_is_masked(text):
+    """ocr-mask-s-1129 review round 2: the left word boundary on «pin» must not drop these."""
+    assert '4821' not in ss.mask_text(text, ss.scan_text(text))
+
+
+@pytest.mark.parametrize('text', ['USERPIN: 4821', 'CARDPIN=4821', 'NEWPIN: 4821', 'Newpin: 4821',
+                                  'userPin: 4821', 'cardPin=4821', 'newpin: 4821'])
+def test_all_caps_or_capitalised_glued_pin_label_is_masked(text):
+    """N65: all-caps and capitalised glued PIN labels hide the value in text and in word boxes."""
+    assert '4821' not in ss.mask_text(text, ss.scan_text(text))
+    words = _words(*text.split())
+    found = ss.scan_all(text, words)
+    assert '4821' not in ss.mask_text(text, found), [s.value for s in found]
+    assert all('4821' not in str(w[4]) for w in ss.mask_words(words, found))
+
+
+@pytest.mark.parametrize('text', ['USERPin: 4821', 'USERpin: 4821', 'SIM1PIN: 4821', 'ATM2PIN: 4821',
+                                  'USERPin=4821', 'SIM1PIN:4821'])
+def test_pin_glued_to_any_identifier_prefix_is_masked(text):
+    """n65 review round 1: a pin label glued to a letter/digit prefix and followed by «:»/«=»."""
+    assert '4821' not in ss.mask_text(text, ss.scan_text(text))
+    words = _words(*text.split())
+    found = ss.scan_all(text, words)
+    assert '4821' not in ss.mask_text(text, found), [s.value for s in found]
+    assert all('4821' not in str(w[4]) for w in ss.mask_words(words, found))
+    assert '4821' in {s.value for s in ss.scan(words)}, 'word path alone'
+
+
+@pytest.mark.parametrize('tokens, value', [(('PIN', '123'), '123'), (('pin', '12ab'), '12ab')])
+def test_bare_pin_takes_short_value_with_a_digit(tokens, value):
+    """ocr-mask-s-1129 review round 2: a bare PIN label takes any next word that has a digit."""
+    assert value in {s.value for s in ss.scan(_words(*tokens))}
+
+
+@pytest.mark.parametrize('text', ['Spin: 5 times', 'Pin message for all messages', 'tokens', 'passport',
+                                  'Spin: 10 times'])
+def test_pin_fix_keeps_ordinary_words(text):
+    found = ss.scan_all(text, _words(*text.split()))
+    assert ss.mask_text(text, found) == text, [s.value for s in found]

@@ -448,7 +448,16 @@ def sync_source(db_path: str, source_id: int, *, window_days: Optional[int] = DE
                 "start_utc = excluded.start_utc, end_utc = excluded.end_utc, "
                 "all_day = excluded.all_day, title = excluded.title, organizer = excluded.organizer, "
                 "attendees = excluded.attendees, status = excluded.status, "
-                "updated_at = excluded.updated_at",
+                "updated_at = excluded.updated_at "
+                # An identical event is not rewritten: the rewrite fires the data_generation
+                # trigger and the 15-minute poller would wake every open page for nothing.
+                "WHERE calendar_events.start_utc IS NOT excluded.start_utc "
+                "OR calendar_events.end_utc IS NOT excluded.end_utc "
+                "OR calendar_events.all_day IS NOT excluded.all_day "
+                "OR calendar_events.title IS NOT excluded.title "
+                "OR calendar_events.organizer IS NOT excluded.organizer "
+                "OR calendar_events.attendees IS NOT excluded.attendees "
+                "OR calendar_events.status IS NOT excluded.status",
                 (source_id, o["uid"], o["occurrence_key"], o["start"], o["end"], int(o["all_day"]),
                  o["title"], o["organizer"], json.dumps(o["attendees"], ensure_ascii=False),
                  o["status"], stamp))

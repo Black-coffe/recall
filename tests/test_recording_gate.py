@@ -156,7 +156,9 @@ def _wait_for(pred, timeout=2.0):
 # ------------------------------------------------------------------ tables
 
 def test_tables_declare_the_two_recording_actions():
-    assert approval_gate.RECORDING_ALLOWED_ACTIONS == frozenset({"recording_stop", "recording_cancel_own"})
+    # agent-intake-dialog-1128 adds pause and a narrowing retarget (tests/test_intake_gate.py)
+    assert approval_gate.RECORDING_ALLOWED_ACTIONS == frozenset({"recording_stop", "recording_cancel_own",
+                                                                 "recording_pause", "recording_narrow"})
     assert {"recording_stop", "recording_cancel_own"} <= set(approval_gate.D_ACTIONS)
     assert approval_gate._CONDITIONAL_D_ROUTES["recording.stop_recording"][0] == "recording_stop"
     assert approval_gate._CONDITIONAL_D_ROUTES["recording.discard_recording"][0] == "recording_cancel_own"

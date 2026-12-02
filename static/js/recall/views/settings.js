@@ -48,6 +48,10 @@
                 <div id="rcSetTgCards">${UI.skeletonList(1)}</div>
             </section>
             <section class="rc-set">
+                <h2 class="rc-set__h">${R.t('settings.passes.title')}</h2>
+                <div id="rcSetPasses">${UI.skeletonList(1)}</div>
+            </section>
+            <section class="rc-set">
                 <h2 class="rc-set__h">${R.t('settings.models.title')}</h2>
                 <div id="rcSetUpd" class="rc-updrow"></div>
                 <div id="rcSetModels">${UI.skeletonList(3)}</div>
@@ -96,6 +100,7 @@
         loadCalendars(ctx);
         loadWatch(ctx);
         loadTgCards(ctx);
+        loadPasses(ctx);
         loadUpdateStatus(ctx);
         loadModels(ctx);
         loadCopilot(ctx);
@@ -743,6 +748,63 @@
                 else UI.toast(tgErr(e), 'error');
             } finally { btn.disabled = false; }
         });
+    }
+
+    // ---- Telegram passes pulse (tg-passes-pulse-1128) ---------------------------------
+    // Read-only: GET /api/automation/status?sections=passes. Journal times are local and
+    // carry no zone, so they are shown as written (U.fmtDate would read them as UTC).
+    async function loadPasses(ctx) {
+        const box = ctx.mount.querySelector('#rcSetPasses');
+        if (!box) return;
+        let d;
+        try { d = await R.api.get('/api/automation/status?sections=passes'); }
+        catch (err) { box.innerHTML = UI.error(err && err.message); return; }
+        if (!ctx.isCurrent()) return;
+        renderPasses(box, ((d || {}).sections || {}).passes || {});
+    }
+
+    function passText(prefix, code) {
+        const key = prefix + code;
+        const txt = R.t(key);
+        return txt === key ? String(code) : txt;
+    }
+
+    function passTime(s) {
+        return s ? String(s).replace('T', ' ').slice(0, 16) : '';
+    }
+
+    function renderPasses(box, sec) {
+        const money = (v) => (v == null ? '?' : Number(v).toFixed(2));
+        const b = sec.budget || {};
+        const head = [
+            sec.enabled ? R.t('settings.passes.on', { n: sec.tick_minutes }) : R.t('settings.passes.off'),
+            sec.busy ? R.t('settings.passes.busy') : '',
+            R.t('settings.passes.budget', { spent: money(b.spent_usd), budget: money(b.budget_usd) })
+                + (b.exhausted ? ' · ' + R.t('settings.passes.budgetDone') : ''),
+            sec.backlog ? R.t('settings.passes.backlog', { n: sec.backlog }) : '',
+        ].filter(Boolean).map(U.esc).join(' · ');
+        const items = (sec.passes || []).map((p) => {
+            const lr = p.last_run;
+            const bad = p.late || (lr && lr.status === 'error');
+            const icon = bad ? 'fa-circle-exclamation' : (lr ? 'fa-circle-check' : 'fa-circle');
+            const color = bad ? 'var(--rc-err)' : (lr ? 'var(--rc-ok)' : 'var(--rc-ink-3)');
+            const parts = [lr
+                ? R.t('settings.passes.last', { at: passTime(lr.finished_at || lr.started_at),
+                    status: passText('settings.passes.status.', lr.status), done: lr.done || 0 })
+                : R.t('settings.passes.never')];
+            if (p.left != null) parts.push(R.t('settings.passes.left', { n: p.left }));
+            if (p.waiting_budget) parts.push(R.t('settings.passes.waitBudget', { n: p.waiting_budget }));
+            if (p.late) parts.push(R.t('settings.passes.late'));
+            const err = p.last_error && bad
+                ? `<div class="rc-mono" style="color:var(--rc-err);font-size:var(--rc-t-xs)">${U.esc(R.t('settings.passes.error', { at: passTime(p.last_error.at), error: p.last_error.error || '' }))}</div>`
+                : '';
+            return `<li style="margin:4px 0"><i class="fa-solid ${icon}" style="color:${color}"></i>
+                <b>${U.esc(passText('settings.passes.name.', p.name))}</b>
+                <span class="rc-mono" style="color:var(--rc-ink-2);font-size:var(--rc-t-sm)"> · ${U.esc(parts.join(' · '))}</span>${err}</li>`;
+        }).join('');
+        box.innerHTML = `<p class="rc-mono" style="color:var(--rc-ink-3);margin:0 0 6px;font-size:var(--rc-t-xs)">${R.t('settings.passes.lede')}</p>
+            <p class="rc-tgcards__note">${head}</p>
+            <ul style="list-style:none;margin:0;padding:0">${items}</ul>`;
     }
 
     // ---- categories: management (tree, CRUD + reparent + move/merge) ----

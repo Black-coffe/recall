@@ -39,9 +39,10 @@ class Config:
     # Phase 16A: originals of uploaded documents (PDF/DOCX/MD/…).
     DOCUMENTS_FOLDER = 'documents'
 
-    # Database
-    DATABASE = 'whisper_history.db'
-    DATABASE_BACKUP_FOLDER = 'db_backups'
+    # Database. Absolute, so the file does not depend on the working directory; RECALL_DB
+    # overrides it (tests/conftest.py points it at a temp DB, test-db-isolation-1128).
+    DATABASE = settings.env('RECALL_DB') or str(BASE_DIR / 'whisper_history.db')
+    DATABASE_BACKUP_FOLDER = str(BASE_DIR / 'db_backups')
 
     # Maximum sizes
     MAX_CONTENT_LENGTH = 20 * 1024 * 1024 * 1024  # 20GB for video files
@@ -197,7 +198,8 @@ class Config:
 
     # Placeholder until the first get_config() (lazy initialization further down in the module).
     RECORDING_ENABLED = False
-    RECORDING_DIR = BASE_DIR / 'recordings' / 'sessions'
+    RECORDING_DIR = (Path(settings.env('RECALL_RECORDING_DIR')) if settings.env('RECALL_RECORDING_DIR')
+                     else BASE_DIR / 'recordings' / 'sessions')
     RECORDING_CHUNK_SECONDS = settings.env_int('RECORDING_CHUNK_SECONDS')
     # ADR-026: how many recordings at once (minimum 1).
     RECORDING_MAX_ACTIVE = max(1, settings.env_int('RECORDING_MAX_ACTIVE'))
@@ -347,7 +349,7 @@ class ProductionConfig(Config):
 class TestingConfig(Config):
     """Configuration for testing"""
     TESTING = True
-    DATABASE = 'test_whisper_history.db'
+    DATABASE = settings.env('RECALL_DB') or 'test_whisper_history.db'
 
     # Smaller limits for tests
     MAX_CONTENT_LENGTH = 10 * 1024 * 1024  # 10MB

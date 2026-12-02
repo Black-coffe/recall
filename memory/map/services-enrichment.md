@@ -1,6 +1,6 @@
 # services — enrichment, documents, commitments, scope
 
-last-verified: 2026-11-13 (4.47.1 document_ingest line only); 2026-11-12 (4.47.0 document_parser line only); 2026-10-28 (task-approval 4.35.0: commitments status machine, task_proposals; other line numbers older, trust names)
+last-verified: 2026-11-18 (4.51.0 entity rollups); 2026-11-13 (4.47.1); 2026-10-28 (commitments/task_proposals; other line numbers older, trust names)
 
 Part of `app/services/*`; hub — [services.md](services.md).
 
@@ -17,23 +17,23 @@ Part of `app/services/*`; hub — [services.md](services.md).
   4.44.2: `enrich_transcription(card_force=)` (default `force`) feeds only the card phase; `backfill(force=True)` passes
   `card_force=False` for `mail_enrich = 0` and Telegram rows, so a forced backfill keeps both guards while the embed phase
   stays forced. A single-record enrich with `force` still runs Claude on a marked record.
+  Entity rollups (4.51.0): `_recompute_entity_aggregates(c, ids)` (`:233`) sums `meeting_entities` links skipping soft-deleted transcriptions
+  (`_LIVE_LINK` `:227`; a missing transcription row still counts). `entity_ids_for_transcriptions` (`:249`, read BEFORE a hard delete: the FK
+  cascade drops the link rows) + `recompute_entities_for_transcriptions` (`:262`, caller's transaction, no commit) are called by soft-delete/restore/bulk-delete
+  (`transcription.py:725,748,776-787`), `telegram.tg_deleted` (`:1165`) and `retention.purge_soft_deleted` (`retention.py:76,94`).
+  `recount_entities(db_path, dry_run, sample=10)` (`:271`) + CLI `recount-entities [--dry-run]` (rollback on dry-run; not during a recording).
 - **document_ingest.py** (4.18.0, moved out of `blueprints/documents.py`) — the document persistence chain: `find_duplicate`,
   `persist_document`, `submit_enrichment`, `describe_tabular`, `structure_json`, and `ingest_file(...)` shared by folder import and
   mail (details — [services-mail.md](services-mail.md)). 4.47.1: `describe_tabular` masks before `text_polishing.describe_sheets`:
   sheet name via `mail_parse.mask`, preview via `_mask_preview` (`:55`; a cell for which `_names_secret` (`:50`) is true masks the cell to
   its right and its column in later rows, then `mail_parse.mask` over the whole preview). Only the copy sent to Claude is masked.
 - **document_parser.py** — `parse_document()` → (text, blocks); parsers by extension (lazy): md/txt/docx/pdf/pptx/xlsx/csv/
-  images. OCR Tesseract (≤50 pages), tables→markdown(+NL description by Claude). PyMuPDF/python-pptx/openpyxl are optional
-  (`ParserUnavailable`); `PARSER_VERSION` → re-parse (4.47.0: `=2`, PPTX tables/charts `_pptx_shape_tables`/`_pptx_chart_markdown` and PDF `find_tables` `_pdf_page_tables` :283 as markdown; pictures — `services-media.md`). `_configure_tesseract()`: binary `OCR_TESSERACT_CMD` or
-  `C:\Program Files\Tesseract-OCR`; languages `OCR_TESSDATA_DIR` or `%LOCALAPPDATA%\Recall\tessdata`.
-- **text_polishing.py** — Claude post-processor: `polish_text()`, `polish_diarized_text()` (stream), `extract_meeting_card()`,
-  `describe_sheets()`, `extract_chat_tasks`, `_strip_json_fence`; 4.35.0 the card/summary/comment/chat prompts ask per task for
-  `for_whom|confidence|importance` and take `owner_names=` (`_owner_line` :325). Lazy client; prompt caching; model `models.get_default_model()` (default
-  `claude-opus-5`, override `CLAUDE_MODEL`).
-- **archive_import.py** — bulk import of `meeting_archive/MM_YYYY/*.md`; idempotent by `source_url=abs-path`.
-- **research.py** — `find_mentions()`, `export_originals()` (0 tokens), `export_summary()` (map-reduce Haiku). FTS5+substring;
-  ±2 segments / ±400 characters; ≤12 fragments/record; batch 40k characters. The axes `category_id/tags/since/until` — via
-  `app/blueprints/research.py:_parse_axes` (`categories.parse_*`). `+rowid IN` — see retrieval.
+  images. OCR Tesseract (≤50 pages), tables→markdown. PyMuPDF/python-pptx/openpyxl optional (`ParserUnavailable`); `PARSER_VERSION` → re-parse
+  (4.47.0: `=2`, PPTX tables/charts, PDF `_pdf_page_tables` :283; pictures — `services-media.md`). `_configure_tesseract()`: `OCR_TESSERACT_CMD`, `OCR_TESSDATA_DIR`.
+- **text_polishing.py** — Claude post-processor: `polish_text()`, `polish_diarized_text()`, `extract_meeting_card()`,
+  `describe_sheets()`, `extract_chat_tasks`; 4.35.0 prompts ask per task `for_whom|confidence|importance`, take `owner_names=`. Model `models.get_default_model()`.
+- **research.py** — `find_mentions()`, `export_originals()` (0 tokens), `export_summary()` (map-reduce Haiku); axes via
+  `app/blueprints/research.py:_parse_axes`. `+rowid IN` (`:134`) — see retrieval.
 
 ## commitments.py — deadlines, digests, task status
 Only stdlib + `app.db.connection` (imported from the stdio-MCP; no torch).
@@ -74,11 +74,8 @@ Only stdlib + `app.db.connection` (imported from the stdio-MCP; no torch).
   bare `category` (two rows with the same name under different `parent` → two nodes); without `parent` — `categories.resolve_node`.
   A single write path: `dry_run` runs the same code (`categories.*` with `commit=False`) and ends with `conn.rollback()`;
   dry-run `stats` == the real ones (except `reembed_scheduled`).
-- `label_uncategorized(db_path, *, min_confidence=0.6)` (`:491`) — auto-labelling with three signals (record title → k-NN with
-  priors → Claude Haiku arbiter).
+- `label_uncategorized(db_path, *, min_confidence=0.6)` (`:491`) — auto-labelling (title → k-NN → Haiku arbiter).
 - `scope_filter_ids(db_path, project)` (`:644`) — a slice by project/person as a **union** of the `meeting_entities` graph,
   a text mention (FTS5+title) and a same-named direction (the graph exists only in the enriched ~16%); comparison by `name_norm`.
   `_expand_to_threads()` expands the slice to whole threads. `CategoryError('ambiguous')` is passed upward (the copilot sees a
   namesake, not an empty result).
-
-> **4.26.0:** the "3 write tools" above is stale; MCP now has 68 tools (47 R + 21 W/D), see root-processes.md.

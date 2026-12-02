@@ -203,7 +203,7 @@ def test_update_in_place_enrich_submits_what_reparse_submits(tmp_path, monkeypat
     calls = []
     monkeypatch.setattr(di, "submit_enrichment",
                         lambda t, db, force=False: calls.append(("enrich", t, db, force)) or "queued")
-    monkeypatch.setattr(di, "describe_tabular", lambda parsed: calls.append(("describe",)) or 0)
+    monkeypatch.setattr(di, "describe_tabular", lambda parsed, **k: calls.append(("describe",)) or 0)
     # unchanged text + force: still the forced Claude pass
     r = di.update_in_place(path, tid, f, enrich=True, force=True)
     assert r["status"] == "updated" and r["enrichment"] == "queued"

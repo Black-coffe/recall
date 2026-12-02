@@ -13,6 +13,7 @@ an unknown mode = off.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import Iterable, Optional
@@ -271,3 +272,353 @@ def filter_screen_chunks(db_path: str, chunks: list) -> tuple[list, int]:
     except PrivacyError:
         kept = [c for c in chunks if (c.get('speaker') or '') != SCREEN_SPEAKER]
     return kept, len(chunks) - len(kept)
+
+
+# ============================================================ Anthropic egress (privacy-whole-1128)
+
+#: Record columns a stop word is looked for in: what an entry point could send of the record or
+#: an MCP read tool could return (the summary and the segments with their speaker labels included).
+_RECORD_TEXT_COLS = ('transcript_text', 'polished_text', 'title', 'description', 'source_name',
+                     'tg_chat_title', 'tg_sender', 'mail_subject', 'mail_from', 'summary_json',
+                     'segments')
+
+
+_JSON_COLS = ('summary_json', 'segments')
+
+
+def _plain(col: str, value):
+    """A JSON column as readable text: segments may be stored with ASCII escapes, so a stop word
+    is looked for in the decoded value. Unparseable JSON is scanned as it is."""
+    if col in _JSON_COLS and isinstance(value, str) and value:
+        try:
+            return json.dumps(json.loads(value), ensure_ascii=False)
+        except (ValueError, TypeError):
+            return value
+    return value
+
+
+def _record_text_cols(conn) -> list[str]:
+    """The ``_RECORD_TEXT_COLS`` this database has (an old one may lack some). No table -> error."""
+    have = {r[1] for r in conn.execute('PRAGMA table_info(transcriptions)')}
+    if not have:
+        raise PrivacyError('table transcriptions is missing')
+    return [c for c in _RECORD_TEXT_COLS if c in have]
+
+
+def private_records_conn(conn, tids: Iterable[int]) -> set[int]:
+    """Which of the records are private on an open connection: in a private direction
+    (descendants included) or with a stop word in any of their text columns. Computed per call
+    from the current category, nothing is stored. Any failure -> ``PrivacyError``."""
+    tids = sorted({int(t) for t in tids if t is not None})
+    if not tids:
+        return set()
+    words = stop_words()
+    try:
+        cats = private_category_ids(conn)
+        out: set[int] = set()
+        for i in range(0, len(tids), 500):
+            part = tids[i:i + 500]
+            marks = ','.join('?' * len(part))
+            if cats:
+                out.update(r[0] for r in conn.execute(
+                    f'SELECT id FROM transcriptions WHERE id IN ({marks}) AND category_id IN '
+                    f'({",".join("?" * len(cats))})', [*part, *sorted(cats)]))
+            if words:
+                cols = _record_text_cols(conn)
+                for r in conn.execute(f'SELECT id, {", ".join(cols)} FROM transcriptions '
+                                      f'WHERE id IN ({marks})', part):
+                    if any(has_stop_word(_plain(c, v), words) for c, v in zip(cols, tuple(r)[1:])):
+                        out.add(r[0])
+        return out
+    except Exception as e:  # noqa: BLE001 - any check failure = nothing goes out
+        logger.warning("privacy: records not verified (%s) - not sending", e)
+        raise PrivacyError(str(e)) from e
+
+
+def private_records(db_path: str, tids: Iterable[int]) -> set[int]:
+    """``private_records_conn`` on its own connection. Failure -> ``PrivacyError``."""
+    tids = list(tids)
+    if not [t for t in tids if t is not None]:
+        return set()
+    try:
+        with get_db_connection(db_path) as conn:
+            return private_records_conn(conn, tids)
+    except PrivacyError:
+        raise
+    except Exception as e:  # noqa: BLE001 - the connection itself failed
+        logger.warning("privacy: records not verified (%s) - not sending", e)
+        raise PrivacyError(str(e)) from e
+
+
+def cloud_allowed(db_path: str, tids: Iterable[int]) -> set[int]:
+    """The records whose text may go to Anthropic (the given ones minus the private ones).
+    Failure -> ``PrivacyError``: the caller sends nothing."""
+    ids = {int(t) for t in tids if t is not None}
+    return ids - private_records(db_path, ids)
+
+
+def record_allowed(db_path: str, tid: int) -> bool:
+    """May this record's text go to Anthropic? Failure -> ``PrivacyError``."""
+    return int(tid) in cloud_allowed(db_path, [tid])
+
+
+def chat_is_private(db_path: str, chat_id) -> bool:
+    """A monitored Telegram chat filed under a private direction. Failure -> ``PrivacyError``."""
+    if chat_id is None:
+        return False
+    try:
+        with get_db_connection(db_path) as conn:
+            cats = private_category_ids(conn)
+            if not cats:
+                return False
+            row = conn.execute('SELECT category_id FROM tg_monitored_chats WHERE chat_id = ?',
+                               (int(chat_id),)).fetchone()
+    except Exception as e:  # noqa: BLE001 - any check failure = nothing goes out
+        logger.warning("privacy: chat not verified (%s) - not sending", e)
+        raise PrivacyError(str(e)) from e
+    return bool(row) and row[0] in cats
+
+
+def category_is_private(db_path: str, category_id) -> bool:
+    """A direction (or project) in the private list or under it. Failure -> ``PrivacyError``."""
+    if category_id is None:
+        return False
+    try:
+        with get_db_connection(db_path) as conn:
+            return int(category_id) in private_category_ids(conn)
+    except Exception as e:  # noqa: BLE001 - any check failure = nothing goes out
+        logger.warning("privacy: direction not verified (%s) - not sending", e)
+        raise PrivacyError(str(e)) from e
+
+
+def cloud_blocked(db_path: str, *, tid=None, category_id=None, chat_id=None,
+                  texts: Iterable[Optional[str]] = ()) -> bool:
+    """For text that is not (yet) a record: True when it must not go to Anthropic - the record
+    ``tid`` is private, ``category_id`` is a private direction, ``chat_id`` a chat filed under one,
+    or any of ``texts`` has a stop word. Failure -> ``PrivacyError``."""
+    words = stop_words()
+    if any(has_stop_word(t, words) for t in texts):
+        return True
+    if tid is not None and not record_allowed(db_path, tid):
+        return True
+    return category_is_private(db_path, category_id) or chat_is_private(db_path, chat_id)
+
+
+def _chunk_texts(ch: dict) -> list:
+    out = [ch.get('text'), ch.get('excerpt'), ch.get('source_name'), ch.get('display_name'),
+           ch.get('tg_chat_title'), ch.get('target_label'), ch.get('speaker')]
+    thread = ch.get('thread') or {}
+    out.append(thread.get('label'))
+    return out
+
+
+def _thread_message_allowed(m: dict, private: set, words: list) -> bool:
+    """A thread message may go with its chunk: its record is not private (a neighbour without a
+    record id is not sent; the hit's record is the chunk's own, already checked) and neither its
+    text nor its sender has a stop word."""
+    tid = m.get('transcription_id')
+    if tid is None and not m.get('is_hit'):
+        return False
+    if tid is not None and tid in private:
+        return False
+    return not has_stop_word(m.get('text'), words) and not has_stop_word(m.get('sender'), words)
+
+
+def cloud_chunks(db_path: str, chunks: list) -> tuple[list, int]:
+    """Retrieval chunks (and attached comments) whose text may go to Anthropic -> (kept, hidden).
+    A chunk goes when its record is not private and its own text has no stop word; a comment
+    chunk also needs a target that is not private (``private_comment_ids``); Telegram
+    thread messages are dropped from a kept chunk (a copy) when their own record is private,
+    their text or sender has a stop word, or a neighbour carries no record id (fail closed).
+    One ``private_records`` call covers the chunks and their thread messages. Failure ->
+    ``PrivacyError``: the caller sends nothing."""
+    if not chunks:
+        return [], 0
+    words = stop_words()
+    tids = [c.get('transcription_id') for c in chunks]
+    for c in chunks:
+        tids.extend(m.get('transcription_id') for m in (c.get('thread') or {}).get('messages') or ())
+    private = private_records(db_path, tids)
+    # a comment chunk speaks about its target card: a task, a thread, a file... (fail closed)
+    notes = [c for c in chunks if c.get('source_type') == 'comment']
+    hidden_notes = private_comment_ids(db_path, [c.get('comment_id') for c in notes])
+    kept = []
+    for ch in chunks:
+        if ch.get('transcription_id') in private:
+            continue
+        if ch.get('source_type') == 'comment' and (ch.get('comment_id') is None
+                                                   or ch.get('comment_id') in hidden_notes):
+            continue
+        if any(has_stop_word(t, words) for t in _chunk_texts(ch)):
+            continue
+        thread = ch.get('thread')
+        if thread and thread.get('messages'):
+            msgs = [m for m in thread['messages'] if _thread_message_allowed(m, private, words)]
+            if len(msgs) != len(thread['messages']):
+                ch = {**ch, 'thread': {**thread, 'messages': msgs}}
+        kept.append(ch)
+    return kept, len(chunks) - len(kept)
+
+
+# ============================================================ MCP read tools (privacy-whole-1128)
+# A record that is private for Anthropic (``private_records``) does not exist for a non-UI reader
+# either: MCP read tools and the app routes they proxy drop it. The web UI still shows it.
+
+def private_category_sql(conn, col: str = 'category_id') -> tuple[str, list]:
+    """`` AND (<col> IS NULL OR <col> NOT IN (...))`` over the private directions, or ``''`` when
+    there are none: lets a list leave private-direction records out of its own count. Failure ->
+    ``PrivacyError``."""
+    try:
+        cats = sorted(private_category_ids(conn))
+    except Exception as e:  # noqa: BLE001 - any check failure = hide
+        logger.warning("privacy: directions not verified (%s) - hiding", e)
+        raise PrivacyError(str(e)) from e
+    if not cats:
+        return '', []
+    return f' AND ({col} IS NULL OR {col} NOT IN ({",".join("?" * len(cats))}))', cats
+
+
+def filter_rows(db_path: str, rows: list, *, key: str = 'transcription_id',
+                text_keys: tuple = ()) -> tuple[list, int]:
+    """Rows a non-UI reader may see -> (kept, hidden): a row bound to a private record (``key``)
+    is dropped, so is a row with a stop word in any of ``text_keys``. A row without a record stays.
+    Failure -> ``PrivacyError`` (the caller hides every row)."""
+    if not rows:
+        return [], 0
+    words = stop_words()
+    private = private_records(db_path, [r.get(key) for r in rows if isinstance(r, dict)])
+    kept = [r for r in rows if isinstance(r, dict) and r.get(key) not in private
+            and not any(has_stop_word(r.get(k) if isinstance(r.get(k), str) else None, words)
+                        for k in text_keys)]
+    return kept, len(rows) - len(kept)
+
+
+def filter_collected(db_path: str, collected: dict) -> dict:
+    """``research.collect`` output without private records; stats recounted from what is kept.
+    Failure -> ``PrivacyError``."""
+    records = collected.get('records') or []
+    kept, _hidden = filter_rows(db_path, records, key='id')
+    by_source: dict = {}
+    for r in kept:
+        by_source[r.get('source_type')] = by_source.get(r.get('source_type'), 0) + 1
+    return {**collected, 'records': kept,
+            'stats': {'records': len(kept), 'mentions': sum(r.get('mentions') or 0 for r in kept),
+                      'by_source': by_source}}
+
+
+def hidden_entities(db_path: str, entity_ids: Iterable[int]) -> set[int]:
+    """Graph entities known only from private records: every live record they are linked to is
+    private. An entity with no linked record stays. Failure -> ``PrivacyError``."""
+    ids = sorted({int(e) for e in entity_ids if e is not None})
+    if not ids:
+        return set()
+    try:
+        links: dict = {}
+        with get_db_connection(db_path) as conn:
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                for r in conn.execute(
+                        'SELECT me.entity_id, me.transcription_id FROM meeting_entities me '
+                        'JOIN transcriptions t ON t.id = me.transcription_id '
+                        f'WHERE t.deleted_at IS NULL AND me.entity_id IN ({",".join("?" * len(part))})',
+                        part):
+                    links.setdefault(r[0], set()).add(r[1])
+    except Exception as e:  # noqa: BLE001 - any check failure = hide
+        logger.warning("privacy: entities not verified (%s) - hiding", e)
+        raise PrivacyError(str(e)) from e
+    if not links:
+        return set()
+    private = private_records(db_path, set().union(*links.values()))
+    return {eid for eid, tids in links.items() if tids <= private}
+
+
+def private_comment_ids(db_path: str, comment_ids: Iterable[int]) -> set[int]:
+    """Comments that speak about something a non-UI reader must not see: a private record (itself,
+    a task's record, a Telegram thread's records, a Media Library file's or a recording session's
+    transcript), a thread or session held under a private direction, an entity known only from
+    private records, a private direction itself. A comment whose target cannot be resolved (no
+    such comment or card, an unknown target type) counts as private. ``speaker`` targets a voice
+    profile, not a record, and stays. The body's stop words are the caller's check.
+    Failure -> ``PrivacyError``."""
+    ids = sorted({int(i) for i in comment_ids if i is not None})
+    if not ids:
+        return set()
+    hidden: set[int] = set()
+    recs: dict = {}
+    ents: dict = {}
+    try:
+        with get_db_connection(db_path) as conn:
+            cats = private_category_ids(conn)
+            rows = {r[0]: r for r in conn.execute(
+                'SELECT id, target_type, target_id, target_key FROM comments '
+                f'WHERE id IN ({",".join("?" * len(ids))})', ids)}
+            for cid in ids:
+                row = rows.get(cid)
+                if row is None:
+                    hidden.add(cid)
+                    continue
+                kind, tid, key = row[1], row[2], row[3]
+                if kind == 'transcription':
+                    recs[cid] = [tid]
+                elif kind == 'action_item':
+                    got = conn.execute('SELECT transcription_id FROM action_items WHERE id = ?',
+                                       (tid,)).fetchone()
+                    if got is None:
+                        hidden.add(cid)
+                    else:
+                        recs[cid] = [got[0]]
+                elif kind == 'tg_thread':
+                    th = conn.execute('SELECT chat_id, category_id FROM tg_threads WHERE id = ?',
+                                      (tid,)).fetchone()
+                    chat = th and conn.execute('SELECT category_id FROM tg_monitored_chats '
+                                               'WHERE chat_id = ?', (th[0],)).fetchone()
+                    if th is None or th[1] in cats or (chat and chat[0] in cats):
+                        hidden.add(cid)
+                    else:
+                        recs[cid] = [r[0] for r in conn.execute(
+                            'SELECT id FROM transcriptions WHERE tg_thread_id = ?', (tid,))]
+                elif kind == 'audio_download':
+                    a = conn.execute('SELECT file_path, category_id FROM audio_downloads WHERE id = ?',
+                                     (tid,)).fetchone()
+                    if a is None or a[1] in cats:
+                        hidden.add(cid)
+                    else:
+                        recs[cid] = [r[0] for r in conn.execute(
+                            'SELECT id FROM transcriptions WHERE file_path = ?', (a[0],))] if a[0] else []
+                elif kind == 'recording_session':
+                    if not key:
+                        hidden.add(cid)
+                        continue
+                    found: list = []
+                    for a in conn.execute('SELECT file_path, category_id FROM audio_downloads '
+                                          'WHERE recording_session_id = ?', (key,)):
+                        if a[1] in cats:
+                            hidden.add(cid)
+                        if a[0]:
+                            found += [r[0] for r in conn.execute(
+                                'SELECT id FROM transcriptions WHERE file_path = ?', (a[0],))]
+                    for s in conn.execute('SELECT transcription_id, reingest_transcription_id, '
+                                          'category_id FROM copilot_sessions '
+                                          'WHERE recording_session_id = ?', (key,)):
+                        if s[2] in cats:
+                            hidden.add(cid)
+                        found += [s[0], s[1]]
+                    recs[cid] = found
+                elif kind == 'entity':
+                    ents[cid] = tid
+                elif kind == 'category':
+                    if tid in cats:
+                        hidden.add(cid)
+                elif kind != 'speaker':
+                    hidden.add(cid)          # a target type this check does not know: fail closed
+            private = private_records_conn(conn, [t for ts in recs.values() for t in ts])
+    except PrivacyError:
+        raise
+    except Exception as e:  # noqa: BLE001 - any check failure = hide
+        logger.warning("privacy: comment targets not verified (%s) - hiding", e)
+        raise PrivacyError(str(e)) from e
+    hidden |= {cid for cid, ts in recs.items() if any(t in private for t in ts if t is not None)}
+    if ents:
+        gone = hidden_entities(db_path, ents.values())
+        hidden |= {cid for cid, eid in ents.items() if eid in gone}
+    return hidden

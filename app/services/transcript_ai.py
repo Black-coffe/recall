@@ -18,7 +18,7 @@ from app import state
 from app.core.i18n import tr
 from app.db.connection import get_db_connection
 from app.repositories import transcriptions as tx_repo
-from app.services import text_polishing
+from app.services import privacy, text_polishing
 from app.services.recording.state import recording_active
 
 logger = logging.getLogger(__name__)
@@ -87,8 +87,27 @@ def _key_refusal(kind: str) -> Optional[TranscriptAIError]:
     return TranscriptAIError("BAD_REQUEST", 400, tr(key))
 
 
-def _call(label: str, fn, *args, error_msg: Optional[str] = None, **kwargs):
-    """A text_polishing.* call: RuntimeError -> 400 with its text, anything else logged + 500."""
+def _private_refusal() -> TranscriptAIError:
+    return TranscriptAIError("PRIVATE_RECORD", 403, tr("transcript.err.private_record"))
+
+
+def _guard(tid: int, db_path: str) -> None:
+    """privacy-whole-1128: a private record (direction or stop word) is not sent to Claude, the
+    web UI included; a failed check refuses too (fail closed)."""
+    try:
+        allowed = privacy.record_allowed(db_path, tid)
+    except privacy.PrivacyError as e:
+        logger.warning("[transcript_ai] tx=%s: privacy not verified - not sent", tid)
+        raise _private_refusal() from e
+    if not allowed:
+        raise _private_refusal()
+
+
+def _call(label: str, fn, *args, tid: int, db_path: str, error_msg: Optional[str] = None,
+          **kwargs):
+    """A text_polishing.* call for record ``tid``: refused for a private record (403
+    PRIVATE_RECORD), RuntimeError -> 400 with its text, anything else logged + 500."""
+    _guard(tid, db_path)
     try:
         return fn(*args, **kwargs)
     except RuntimeError as e:
@@ -229,9 +248,10 @@ def _run_polish(tid, *, model, force, db_path, target_lang=None) -> dict:
             tid, len(segments), len(speaker_map),
         )
         result = _call("polish", text_polishing.polish_diarized_transcript, segments, speaker_map,
-                       model=model)
+                       model=model, tid=tid, db_path=db_path)
     else:
-        result = _call("polish", text_polishing.polish_transcript, raw_text, model=model)
+        result = _call("polish", text_polishing.polish_transcript, raw_text, model=model,
+                       tid=tid, db_path=db_path)
 
     polished = result["polished_text"]
     if not polished:
@@ -293,6 +313,7 @@ def _run_summarize(tid, *, model, force, db_path, target_lang=None) -> dict:
         text=body if not diarized_text else raw_text,
         diarized_text=diarized_text,
         model=model,
+        tid=tid, db_path=db_path,
     )
 
     payload = {
@@ -342,7 +363,7 @@ def _run_sentiment(tid, *, model, force, db_path, target_lang=None) -> dict:
         raise _empty()
 
     result = _call("sentiment", text_polishing.analyze_sentiment, diarized_text, model=model,
-                   error_msg=tr("transcript.err.claude_api"))
+                   error_msg=tr("transcript.err.claude_api"), tid=tid, db_path=db_path)
 
     payload = {"speakers": result["speakers"], "model": result["model"]}
     with get_db_connection(db_path) as conn:
@@ -393,7 +414,8 @@ def _run_translate(tid, *, model, force, db_path, target_lang=None) -> dict:
         raise _empty()
 
     result = _call("translate", text_polishing.translate_transcript,
-                   text=body_text, target_lang=target_lang, diarized_text=diarized_text, model=model)
+                   text=body_text, target_lang=target_lang, diarized_text=diarized_text, model=model,
+                   tid=tid, db_path=db_path)
 
     translated = result["translated_text"]
     if not translated:
@@ -451,7 +473,7 @@ def _run_topics(tid, *, model, force, db_path, target_lang=None) -> dict:
 
     result = _call("topics", text_polishing.extract_topics,
                    text=body_text, diarized_text=diarized_text, model=model,
-                   error_msg=tr("transcript.err.claude_api"))
+                   error_msg=tr("transcript.err.claude_api"), tid=tid, db_path=db_path)
 
     payload = {"topics": result["topics"], "model": result["model"]}
     with get_db_connection(db_path) as conn:

@@ -246,7 +246,7 @@ def test_cancel_own_is_gated(wire):
 
 # --- get_copilot_timeline (R) -------------------------------------------------------------------
 
-def test_timeline_list_caps_limit(api):
+def test_timeline_list_caps_limit(api, db):
     calls, replies = api
     replies["/api/copilot/sessions"] = {"success": True, "sessions": [{"id": 1}]}
     out = m.get_copilot_timeline(limit=500, offset=3)
@@ -270,7 +270,7 @@ def test_timeline_by_id_with_comment_provenance(api, db):
     assert prov == {"owner note": "owner", "agent note": "mcp_agent"}
 
 
-def test_timeline_md_export_and_by_transcription(api):
+def test_timeline_md_export_and_by_transcription(api, db):
     calls, replies = api
     replies["/api/copilot/5/export"] = {"status_code": 200, "text": "# Session\n" + "x" * 500}
     out = m.get_copilot_timeline(copilot_session_id=5, format="md", max_chars=100)
@@ -281,7 +281,7 @@ def test_timeline_md_export_and_by_transcription(api):
     assert calls[-1][1] == "/api/copilot/by-transcription/9"
 
 
-def test_timeline_budget_drops_events(api):
+def test_timeline_budget_drops_events(api, db):
     _, replies = api
     events = [{"id": i, "kind": "insight_local", "payload": {"text": "ж" * 300}} for i in range(200)]
     replies["/api/copilot/5/timeline"] = {"success": True, "timeline": {

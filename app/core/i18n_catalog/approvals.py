@@ -324,3 +324,56 @@ MESSAGES.update({
         "en": "Claude: on, every new and changed file goes to paid Claude enrichment.",
     },
 })
+# agent-intake-dialog-1128: a non-UI caller narrowing what Recall collects
+MESSAGES.update({
+    "approvals.action.telegram_disable_chat": {
+        "uk": "Перестати слухати чат Telegram.", "en": "Stop listening to a Telegram chat.",
+    },
+    "approvals.impact.telegram_disable_chat": {
+        "uk": "Нові повідомлення чату більше не потраплятимуть в архів; збережене лишається.",
+        "en": "New messages of the chat stop reaching the archive; what is stored stays.",
+    },
+    "approvals.action.recording_pause": {
+        "uk": "Поставити запис дзвінка на паузу.", "en": "Pause a call recording.",
+    },
+    "approvals.impact.recording_pause": {
+        "uk": "Записано хвилин: {count}; до відновлення нічого не записується.",
+        "en": "{count} min recorded so far; nothing is recorded until it is resumed.",
+    },
+    "approvals.action.recording_narrow": {
+        "uk": "Записувати менше звуку програм у записі дзвінка.",
+        "en": "Record less application sound in a call recording.",
+    },
+    "approvals.impact.recording_narrow": {
+        "uk": "Звук програм, що випадають, відтепер не записується; записане лишається.",
+        "en": "Sound of the dropped applications is not recorded from now on; what is recorded stays.",
+    },
+    "approvals.extra.source_change": {
+        "uk": "Зараз: {before}. Після: {after}.", "en": "Now: {before}. After: {after}.",
+    },
+    "approvals.extra.source_all": {"uk": "увесь системний звук", "en": "all system sound"},
+    "approvals.extra.source_include": {"uk": "лише «{apps}»", "en": "only «{apps}»"},
+    "approvals.extra.source_exclude": {"uk": "усе, крім «{apps}»", "en": "everything but «{apps}»"},
+    "approvals.action.copilot_disable": {
+        "uk": "Вимкнути ко-пілота дзвінків.", "en": "Turn the call copilot off.",
+    },
+    "approvals.impact.copilot_disable": {
+        "uk": "Після перезапуску Recall ко-пілот не працюватиме під час дзвінків.",
+        "en": "After a Recall restart the copilot does not run during calls.",
+    },
+    "approvals.action.mail_label_disable": {
+        "uk": "Перестати збирати поштову папку.", "en": "Stop collecting a mail folder.",
+    },
+    "approvals.impact.mail_label_disable": {
+        "uk": "Нові листи папки більше не потраплятимуть в архів; збережене лишається.",
+        "en": "New mail of the folder stops reaching the archive; what is stored stays.",
+    },
+    "approvals.action.drive_disable": {
+        "uk": "Перестати збирати Google Диск.", "en": "Stop collecting Google Drive.",
+    },
+    "approvals.impact.drive_disable": {
+        "uk": "Нові й змінені файли Диска більше не потраплятимуть в архів; збережених файлів: {count}, "
+              "вони лишаються.",
+        "en": "New and changed Drive files stop reaching the archive; {count} stored files stay.",
+    },
+})

@@ -29,6 +29,8 @@ from typing import Iterator, Optional
 
 from app.db.connection import get_db_connection
 from app.repositories import transcriptions as tx_repo
+from app.core.i18n import tr
+from app.services import record_meta
 from app.services import text_polishing
 from app.services.categories import (
     date_sql, filter_sql, parse_date, parse_filter, parse_tags, tags_sql,
@@ -367,7 +369,9 @@ def collect(db_path: str, q: str, category_id=None, display=None, *,
             records.append({
                 "id": tid,
                 "source_type": row["source_type"],
-                "title": row["source_name"] or row["youtube_title"] or f"#{tid}",
+                "title": record_meta.display_name(
+                    {"id": tid, "title": row["title"],
+                     "source_name": row["source_name"] or row["youtube_title"]}),
                 "date_sort": str(date_sort),
                 "date_display": row["created_at"] or str(date_sort),
                 "who": _record_who(row),
@@ -613,7 +617,15 @@ def summarize_stream(db_path: str, q: str, category_id=None,
 
     collected = collect(db_path, q, category_id, display=display,
                        tags=tags, since=since, until=until)
-    records = collected["records"]
+    # privacy-whole-1128: fragments of private records (a private direction, a stop word) never
+    # go to Claude, the web UI included; a failed check sends nothing.
+    from app.services import privacy
+    try:
+        allowed = privacy.cloud_allowed(db_path, [r["id"] for r in collected["records"]])
+    except privacy.PrivacyError:
+        yield _sse("error", {"error": tr("knowledge.memory.err.privacy_unverified")})
+        return
+    records = [r for r in collected["records"] if r["id"] in allowed]
     blocks = _summary_blocks(records)
     if not blocks:
         yield _sse("error", {"error": "Не знайдено фрагментів для саммарі"})

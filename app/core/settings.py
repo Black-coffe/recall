@@ -101,6 +101,14 @@ REGISTRY: tuple[Setting, ...] = (
             "text|json — log line format.",
             "json turns on JsonFormatter on the file+stream handlers in app.py.",
             ),
+    Setting("RECALL_DB", "", "path", "Server",
+            "Path to the SQLite archive DB. Empty → BASE_DIR/whisper_history.db (the live archive).",
+            "Becomes Config.DATABASE (and mcp_server.DB_PATH); tests/conftest.py points it at a temp DB "
+            "so no test reaches the live archive.", scope="config"),
+    Setting("RECALL_RECORDING_DIR", "", "path", "Server",
+            "Folder of recording sessions. Empty → BASE_DIR/recordings/sessions.",
+            "Becomes Config.RECORDING_DIR (the SessionStore root); tests/conftest.py points it at a temp dir.",
+            scope="config"),
 
     # --- Transcription (whisper) ---
     Setting("WHISPER_BACKEND", "faster", "str", "Transcription",
@@ -661,7 +669,7 @@ REGISTRY: tuple[Setting, ...] = (
             "Empty → import-folder is forbidden everywhere (deny-by-default, T1.3)."),
     Setting("DATABASE", "whisper_history.db", "path", "OCR / documents",
             "Path to the SQLite DB for the standalone CLI run of app/services/comments.py.",
-            "config.py keeps its own hardcode DATABASE='whisper_history.db' (a duplicate, non-goal 5 — not eliminated)."),
+            "The app itself reads RECALL_DB (config.py), not this variable."),
 
     # --- Claude API ---
     Setting("ANTHROPIC_API_KEY", "", "secret", "Claude API",
@@ -813,6 +821,23 @@ REGISTRY: tuple[Setting, ...] = (
     Setting("RECALL_PUBLIC_URL", "", "str", "Pipes",
             "Recall address visible from a phone (e.g. https://home-pc.<tailnet>.ts.net via tailscale serve).",
             "Base of links in the briefing cards in Telegram. Empty → RECALL_API_URL (open only on this PC)."),
+
+    # --- Scheduled Telegram passes (tg-passes-pulse-1128) ---
+    Setting("PASSES_ENABLED", "1", "bool", "Telegram passes",
+            "Telegram thread and task passes run by themselves inside Recall (app/services/passes.py).",
+            "1 → in the app.py process (under __main__) a daemon thread runs resettle, close-idle, triage, "
+            "task extraction and chat profiles in small batches, only while no recording or copilot is active. "
+            "0 → the thread does not start, one line in the log; the CLI passes still work."),
+    Setting("PASSES_TICK_MINUTES", "15", "int", "Telegram passes",
+            "Minutes between two ticks of the pass scheduler.",
+            "Each tick runs every pass once with at most PASSES_BATCH items; a backlog is caught up over ticks."),
+    Setting("PASSES_BATCH", "25", "int", "Telegram passes",
+            "Items (bursts, threads, chats) each pass takes per tick.",
+            "Bounds how long a pass holds the local model; a model call in flight is not interrupted by a call start."),
+    Setting("PASSES_CLAUDE_DAILY_USD", "2.0", "float", "Telegram passes",
+            "Daily Claude budget (USD) of the scheduled task extraction.",
+            "Once today's cost of scheduled extraction reaches it, extraction waits for the next day; "
+            "the waiting threads stay pending and are counted in the pulse."),
 
     # --- Logging ---
     Setting("RECALL_LOG_TO_FILE", "0", "bool", "Logging",

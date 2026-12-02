@@ -1,6 +1,6 @@
 # services — retrieval, RAG chat, grep
 
-last-verified: 2026-11-12
+last-verified: 2026-11-18 (4.51.0 comment filter); 2026-11-12
 
 Part of `app/services/*`; hub — [services.md](services.md). Env registry — `app/core/settings.py`.
 
@@ -11,6 +11,9 @@ Part of `app/services/*`; hub — [services.md](services.md). Env registry — `
   diversity cap; OFF).
   - Filters: both branches `deleted_at IS NULL AND duplicate_of IS NULL`; the vector one — ONLY the current epoch
     (`embedding_model = ? AND embedding_version = ?`).
+  - Comment branch (4.51.0): `_comment_base_where` (`:501`), `_hydrate_comments` (`:568`, `:589`) and `attach_comments` (`:1187`) all add
+    `live_target_clause('c')` from `app/services/comment_filters.py` — comments of a trashed or purged transcription never
+    reach search/ask. See `docs/wiki/rag-context-integrity.md`.
   - `_VectorCache` (`:236`, singleton `_VECTOR_CACHE`; `_reset_vector_cache()` `:358` for tests): the current-epoch matrix
     (float32, grows by doubling) is resident per process. `_vector_search` (`:363`) sends SQL that returns ONLY chunk ids
     (record filters + epoch + scope); `rows_for()` appends unseen ids' BLOBs, remembers vector-less/bad-dim ids in `_novec`, and

@@ -328,6 +328,10 @@ MESSAGES: dict = {
         "uk": "language має бути рядком",
         "en": "language must be a string",
     },
+    "transcript.err.private_record": {
+        "uk": "Запис приватний (приватний напрямок або стоп-слово): у Claude не надсилається",
+        "en": "The record is private (a private direction or a stop word): not sent to Claude",
+    },
     "transcript.err.tx_not_found": {
         "uk": "Транскрибування не знайдено",
         "en": "Transcription not found",

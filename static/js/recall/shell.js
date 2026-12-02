@@ -54,6 +54,7 @@
         startConnWatch();
         startCallPrompts();
         startRecBadge();
+        startDataWatch();
         checkRecovered();
         initServiceWorker();
     };
@@ -357,56 +358,161 @@
     }
 
     // ============================================================
-    // Service worker: registration + "new version available" update flow.
-    // sw.js no longer calls self.skipWaiting() unconditionally on install —
-    // a newly installed worker stays "waiting" until the user explicitly
-    // asks for it here (button click → SKIP_WAITING message), so an open
-    // tab is never silently switched to new module code mid-session.
+    // Archive changes reach an open page (recording-save-cache-1202 S4).
+    // GET /api/data-version returns a counter that SQLite triggers bump on every archive write,
+    // whatever process made it (app.py, the Telegram listener, the MCP server). On a change the
+    // shared caches (categories, tags, sidebar counts) are refetched; a list screen redraws
+    // itself through its view's refresh() once the owner is not typing or inside a dialog;
+    // any other screen gets a "data changed - refresh" toast instead of a redraw under the
+    // owner's hands. Polling happens only while the tab is visible, and on focus.
     // ============================================================
+    const DATA_POLL_MS = 5000;
+    const DATA_LIST_ROUTES = new Set(['home', 'library', 'audio', 'tasks', 'telegram']);
+    let dataVersion = null;
+    let dataPending = false;
+    let dataPolling = false;
+    let dataToast = null;      // { el, path } of the shown "data changed" toast
+
+    function startDataWatch() {
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) pollDataVersion(); });
+        window.addEventListener('focus', () => pollDataVersion());
+        pollDataVersion();
+        setInterval(pollDataVersion, DATA_POLL_MS);
+    }
+
+    async function pollDataVersion() {
+        if (document.hidden || dataPolling) return;
+        dataPolling = true;
+        try {
+            dropStaleDataToast();
+            let d = null;
+            try { d = await R.api.get('/api/data-version', { retries: 0 }); }
+            catch (err) { console.debug('[shell] data version poll failed:', err && err.message); return; }
+            const v = d && typeof d.version === 'number' ? d.version : null;
+            if (v === null) return;
+            if (dataVersion === null) { dataVersion = v; return; }   // first read = the page's baseline
+            if (v !== dataVersion) {
+                dataVersion = v;
+                await refreshSharedCaches();
+                dataPending = true;
+            }
+            if (dataPending) await applyDataChange();
+        } finally {
+            dataPolling = false;
+        }
+    }
+
+    async function refreshSharedCaches() {
+        R.state.stats = null;
+        shell.loadCounts();
+        if (R.ui && R.ui.refreshCaches) await R.ui.refreshCaches();
+    }
+
+    function currentRoute() {
+        const m = R.router && R.router.match(window.location.pathname);
+        return m ? m.route : null;
+    }
+
+    async function applyDataChange() {
+        const route = currentRoute();
+        const view = route && R.views[route.view];
+        if (route && DATA_LIST_ROUTES.has(route.id) && view && typeof view.refresh === 'function') {
+            if (ownerIsBusy()) return;   // stays pending: the next tick tries again
+            dataPending = false;
+            try { await view.refresh(); }
+            catch (err) { console.warn('[shell] view refresh failed:', err && err.message); }
+            return;
+        }
+        dataPending = false;
+        showDataToast();
+    }
+
+    // The toast belongs to the screen it was shown on: a route change renders fresh data anyway.
+    function dropStaleDataToast() {
+        if (!dataToast) return;
+        if (dataToast.path === window.location.pathname + window.location.search && dataToast.el.isConnected) return;
+        dataToast.el.remove();
+        dataToast = null;
+    }
+
+    function showDataToast() {
+        dropStaleDataToast();
+        if (dataToast) return;
+        const wrap = document.getElementById('rcToasts');
+        if (!wrap) return;
+        const t = document.createElement('div');
+        t.className = 'rc-toast rc-toast--action';
+        t.innerHTML = '<i class="rc-ico fa-solid fa-rotate"></i><span></span>' +
+            '<button type="button" class="rc-toast__action"></button>' +
+            '<button type="button" class="rc-toast__x" aria-label="' + R.t('core.close') + '">&times;</button>';
+        t.querySelector('span').textContent = R.t('core.shell.dataChanged');
+        t.querySelector('.rc-toast__action').textContent = R.t('core.shell.dataRefresh');
+        const close = () => { t.remove(); dataToast = null; };
+        t.querySelector('.rc-toast__action').addEventListener('click', () => { close(); R.router.reload(); });
+        t.querySelector('.rc-toast__x').addEventListener('click', close);
+        wrap.appendChild(t);
+        dataToast = { el: t, path: window.location.pathname + window.location.search };
+    }
+
+    // ============================================================
+    // Service worker: registration + taking a new version.
+    // sw.js activates a new worker on install (skipWaiting) and serves /static/* network-first,
+    // so F5 always gets fresh code. When the new worker takes control of an open tab, the tab
+    // reloads by itself if the owner is not in the middle of something (pageIsIdle); otherwise
+    // it shows the "new version" toast and reloads on its click or once the page turns idle.
+    // ============================================================
+    const SW_IDLE_RETRY_MS = 5000;
     let swUpdateToastShown = false;
-    let swUpdateRequested = false;
     let swReloadOnce = false;
 
     function initServiceWorker() {
         if (!('serviceWorker' in navigator)) return;
+        // A tab that had no controller at load gets its very first claim from clients.claim():
+        // that is not an update, so it must not reload.
+        const hadController = !!navigator.serviceWorker.controller;
         navigator.serviceWorker.register('/sw.js').then((reg) => {
-            // A worker may already be waiting from before this page load
-            // (tab was open when a new version installed).
-            if (reg.waiting && navigator.serviceWorker.controller) promptSwUpdate(reg);
-            const trackInstalling = (installing) => {
-                if (!installing) return;
-                installing.addEventListener('statechange', () => {
-                    // "installed" + an existing controller = this is an
-                    // update, not the very first install on this page.
-                    if (installing.state === 'installed' && navigator.serviceWorker.controller) {
-                        promptSwUpdate(reg);
-                    }
-                });
-            };
-            // Cover the race where install was already in progress by the
-            // time .then() fired (updatefound would've fired before we
-            // could listen for it) — check reg.installing directly too.
-            trackInstalling(reg.installing);
-            reg.addEventListener('updatefound', () => trackInstalling(reg.installing));
+            // A worker left waiting by the old sw.js (it waited for a toast click): let it go.
+            if (reg.waiting && hadController) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
         }).catch((err) => console.warn('[shell] SW register failed:', err && err.message));
 
-        // Reload exactly once, and only after WE asked for the update (via
-        // the toast button below) — guards against any reload loop and
-        // against reloading on the very first-ever SW claim of a fresh tab.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
-            if (!swUpdateRequested || swReloadOnce) return;
-            swReloadOnce = true;
-            window.location.reload();
+            if (!hadController || swReloadOnce) return;
+            if (pageIsIdle()) { reloadForUpdate(); return; }
+            promptSwUpdate();
+            const timer = setInterval(() => {
+                if (swReloadOnce) { clearInterval(timer); return; }
+                if (pageIsIdle()) { clearInterval(timer); reloadForUpdate(); }
+            }, SW_IDLE_RETRY_MS);
         });
     }
 
-    function promptSwUpdate(reg) {
+    // Idle = nothing a reload would take from the owner: no live recording and not on the
+    // record screen (a save may be in flight there), no open dialog, no focused field.
+    function pageIsIdle() {
+        if (recCount > 0 || window.location.pathname === '/record') return false;
+        if (document.querySelector('.rc-modal-ov')) return false;
+        const a = document.activeElement;
+        if (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) return false;
+        return true;
+    }
+
+    // Busy = inside a dialog or with a focused field: a list redraw would take the input away.
+    function ownerIsBusy() {
+        if (document.querySelector('.rc-modal-ov')) return true;
+        const a = document.activeElement;
+        return !!(a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)));
+    }
+
+    function reloadForUpdate() {
+        if (swReloadOnce) return;
+        swReloadOnce = true;
+        window.location.reload();
+    }
+
+    function promptSwUpdate() {
         if (swUpdateToastShown) return;
         swUpdateToastShown = true;
-        showActionToast(R.t('core.shell.newVersion'), R.t('core.shell.update'), () => {
-            swUpdateRequested = true;
-            if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-        });
+        showActionToast(R.t('core.shell.newVersion'), R.t('core.shell.update'), reloadForUpdate);
     }
 
     // A toast with an action button that does NOT auto-dismiss (unlike

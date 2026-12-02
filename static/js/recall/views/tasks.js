@@ -76,6 +76,7 @@
     let listEl = null, cats = null, state = null;
     // How many rows are already loaded in each bucket + whether it is expanded.
     let shown = {}, opened = {}, windows = {}, owners = [];
+    let curCtx = null, lastKey = null;   // for refresh(): the mounted ctx and what is on screen
 
     // C9: the same filter bar as on Library/Media library/Graph, duplicated
     // on purpose (09 — only shared helpers, not a shared filter-bar component).
@@ -96,6 +97,7 @@
         if (!PERIODS.some(p => p.k === state.period)) state.period = 'all';
         if (!STATUSES.some(s => s.k === state.status)) state.status = 'open';
         shown = {}; opened = {}; windows = {}; owners = [];
+        curCtx = ctx; lastKey = null;
 
         const catOpts = UI.catOptions(state.category_id, { first: 'all' });
         const tagSel = UI.tagOptions ? UI.tagOptions(state.tags) : '<select multiple class="rc-select rc-select--sm" disabled></select>';
@@ -199,35 +201,64 @@
 
     // One bucket = one request. This way «Без дати» (a thousand-plus rows) does not eat
     // the limit of the overdue ones, and every bucket scrolls independently.
-    async function load(ctx) {
-        listEl.innerHTML = UI.skeletonList(6);
+    // quiet = the archive changed under the open page (refresh()): no skeleton, and the buckets
+    // are repainted only when the answers or the category names differ from what is shown.
+    async function load(ctx, quiet) {
+        if (!listEl) return;
+        if (!quiet) listEl.innerHTML = UI.skeletonList(6);
+        const catList = () => (R.state.categories || {}).list || [];
         try {
             const first = await R.api.actionItems(params({ window: 'overdue', limit: bucketLimit('overdue') }));
-            if (!ctx.isCurrent()) return;
-            windows = first.windows || {};
-            owners = first.owners || [];
-            const total = windows.all || 0;
-            if (!total) { renderOwners(ctx); await renderEmpty(ctx); return; }
+            if (!ctx.isCurrent() || !listEl) return;
+            const total = (first.windows || {}).all || 0;
+            if (!total) {
+                const key = JSON.stringify([first, catList()]);
+                if (quiet && key === lastKey) return;
+                lastKey = key;
+                windows = first.windows || {};
+                owners = first.owners || [];
+                renderOwners(ctx); await renderEmpty(ctx); return;
+            }
 
             const rest = await Promise.all(BUCKETS.slice(1).map(b =>
                 (b.lead === 0 && !opened[b.k])
                     ? Promise.resolve({ action_items: [] })     // a collapsed one is not fetched
                     : R.api.actionItems(params({ window: b.k, limit: bucketLimit(b.k) }))
                         .catch(() => ({ action_items: [] }))));
-            if (!ctx.isCurrent()) return;
+            if (!ctx.isCurrent() || !listEl) return;
 
             const data = { overdue: first.action_items || [] };
             BUCKETS.slice(1).forEach((b, i) => { data[b.k] = rest[i].action_items || []; });
+            const key = JSON.stringify([first.windows, first.owners, data, catList()]);
+            if (quiet && key === lastKey) return;
+            lastKey = key;
+            windows = first.windows || {};
+            owners = first.owners || [];
 
             renderOwners(ctx);
             listEl.innerHTML = BUCKETS.map(b => bucketHTML(b, data[b.k])).filter(Boolean).join('')
                 || UI.empty(T('knowledge.tasks.nothing'), T('knowledge.tasks.nothingHint'), 'fa-clipboard-check');
             wire(ctx);
         } catch (err) {
-            if (!ctx.isCurrent()) return;
+            if (!ctx.isCurrent() || !listEl) return;
+            if (quiet) { console.warn('[tasks] refresh failed:', err && err.message); return; }
             listEl.innerHTML = UI.error(err.message, { retry: true });
             UI.bindErrorRetry(listEl, () => load(ctx));
         }
+    }
+
+    // The archive changed (shell data watch): new options in the category filter, then the
+    // buckets reloaded in place with what is expanded and shown kept.
+    async function refresh() {
+        const ctx = curCtx;
+        if (!ctx || !ctx.isCurrent() || !listEl) return;
+        cats = R.state.categories || await UI.loadCategories();
+        const catSel = ctx.mount.querySelector('#rcTaskCat');
+        if (catSel && document.activeElement !== catSel) {
+            catSel.innerHTML = UI.catOptions(state.category_id, { first: 'all' });
+            catSel.value = state.category_id;
+        }
+        await load(ctx, true);
     }
 
     function bucketLimit(k) {
@@ -327,11 +358,13 @@
         </div>`;
     }
 
-    // Yes / No on a proposal row; a press swaps them for a one-step undo.
+    // Yes / No / Done on a proposal row; a press swaps them for a one-step undo.
     function decisionActs(a) {
         return `<button class="rc-btn rc-btn--sm rc-btn--primary" data-decide="approve">${T('knowledge.tasks.act.yes')}</button>`
             + (REJECT_FROM.includes(a.status)
-                ? `<button class="rc-btn rc-btn--sm" data-decide="reject">${T('knowledge.tasks.act.no')}</button>` : '');
+                ? `<button class="rc-btn rc-btn--sm" data-decide="reject">${T('knowledge.tasks.act.no')}</button>` : '')
+            // Done straight from a proposal: the task was already done, so no Yes first.
+            + `<button class="rc-btn rc-btn--sm" data-decide="done" title="${T('knowledge.tasks.act.doneAria')}">${T('knowledge.tasks.act.done')}</button>`;
     }
 
     function statusActs(a) {
@@ -350,9 +383,11 @@
             const id = row.dataset.id;
             try {
                 if (btn.dataset.decide) {
-                    const res = await R.api.taskDecide(id, btn.dataset.decide);
+                    const d = btn.dataset.decide;
+                    // `done` is a status, not a decision action (ADR-056 PATCH body).
+                    const res = d === 'done' ? await R.api.setActionStatus(id, 'done') : await R.api.taskDecide(id, d);
                     row.classList.add('is-decided');
-                    acts.innerHTML = `<span class="rc-task__decided rc-mono">${T(btn.dataset.decide === 'approve' ? 'knowledge.tasks.decided.approved' : 'knowledge.tasks.decided.rejected')}</span>`
+                    acts.innerHTML = `<span class="rc-task__decided rc-mono">${T('knowledge.tasks.decided.' + (d === 'approve' ? 'approved' : d === 'done' ? 'done' : 'rejected'))}</span>`
                         + `<button class="rc-btn rc-btn--sm" data-undo="${U.esc(res.event_id)}">${T('knowledge.tasks.act.undo')}</button>`;
                 } else {
                     const res = await R.api.undoActionEvent(btn.dataset.undo);
@@ -449,6 +484,7 @@
 
     R.views.tasks = {
         render,
-        destroy() { listEl = null; cats = null; state = null; shown = {}; opened = {}; windows = {}; owners = []; },
+        refresh,
+        destroy() { listEl = null; cats = null; state = null; shown = {}; opened = {}; windows = {}; owners = []; curCtx = null; lastKey = null; },
     };
 })();

@@ -330,6 +330,18 @@ def _mcp_screen_filter(db_path: str, channel: str, chunks: list) -> list:
     return kept
 
 
+def _cloud_filter(db_path: str, chunks: list) -> list:
+    """Both channels, the web UI included (privacy-whole-1128): chunks and attached comments of
+    private records (a private direction, a stop word) are dropped BEFORE the Claude call, so the
+    numbered context and `sources` stay one list. A failed check raises ``PrivacyError``
+    (nothing is sent)."""
+    from app.services import privacy
+    kept, hidden = privacy.cloud_chunks(db_path, chunks)
+    if hidden:
+        logger.info("[rag] %d chunk(s) of private records kept away from Claude", hidden)
+    return kept
+
+
 def answer_question(
     db_path: str,
     question: str,
@@ -367,6 +379,7 @@ def answer_question(
                            tags=tags, since=since, until=until)
     chunks = _mcp_screen_filter(db_path, channel,
                                 retrieval.attach_thread_context(db_path, res["chunks"]))
+    chunks = _cloud_filter(db_path, chunks)
     if not chunks:
         return {
             "answer": "У архіві не знайдено релевантної інформації за цим запитом.",
@@ -376,7 +389,7 @@ def answer_question(
 
     # Priority layer 2: corrections and pinned comments of those records that
     # made it into the output -- even if they themselves did not match the query.
-    attached = retrieval.attach_comments(db_path, chunks)
+    attached = _cloud_filter(db_path, retrieval.attach_comments(db_path, chunks))
     # `sources` must be THE SAME list that is numbered in the context --
     # otherwise [n] in the answer points to the wrong source (see order_citables).
     sources = order_citables(chunks, attached)
@@ -525,7 +538,14 @@ def answer_question_stream(
                            tags=tags, since=since, until=until)
     chunks = _mcp_screen_filter(db_path, channel,
                                 retrieval.attach_thread_context(db_path, res["chunks"]))
-    attached = retrieval.attach_comments(db_path, chunks)
+    from app.services import privacy
+    try:
+        chunks = _cloud_filter(db_path, chunks)
+        attached = _cloud_filter(db_path, retrieval.attach_comments(db_path, chunks))
+    except privacy.PrivacyError:
+        from app.core.i18n import tr
+        yield _sse("error", {"error": tr("knowledge.memory.err.privacy_unverified")})
+        return
     # The same order as in the context: the client resolves [n] as sources[n-1],
     # so attached comments must be HERE, not in a separate field -- they are
     # numbered on a par with the rest (see order_citables).

@@ -122,7 +122,8 @@ class CopilotWorker:
     def _get_escalator(self) -> Escalator:
         """Lazy escalator construction (Claude via text_polishing._get_client)."""
         if self._escalator is None:
-            self._escalator = Escalator()
+            # the db: archive evidence of a private record stays away from Claude (privacy-whole-1128)
+            self._escalator = Escalator(db_path=self._db_path)
         return self._escalator
 
     # ----------------------------------------------------------- lifecycle

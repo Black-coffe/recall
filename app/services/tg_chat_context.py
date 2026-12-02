@@ -38,7 +38,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from app.db.connection import get_db_connection
 
@@ -213,14 +213,15 @@ def _build_prompt(title: str, people: list[dict], threads: list[dict],
 
 
 def _ask_model(title: str, people: list[dict], threads: list[dict],
-               samples: dict[int, list[dict]], model: Optional[str]) -> Optional[dict]:
+               samples: dict[int, list[dict]], model: Optional[str],
+               keep_alive: Optional[str] = None) -> Optional[dict]:
     from app.services import local_llm
 
     try:
         resp = local_llm.generate_json(
             _build_prompt(title, people, threads, samples), schema=_SCHEMA,
             system=_SYSTEM, max_tokens=1200, model=model or CONTEXT_MODEL,
-            timeout=CONTEXT_TIMEOUT)
+            timeout=CONTEXT_TIMEOUT, keep_alive=keep_alive)
     except Exception as exc:
         logger.warning("[tg_context] model did not respond (%s) — keeping the hard part", exc)
         return None
@@ -305,7 +306,7 @@ def needs_refresh(db_path: str, chat_id: int, *, now: Optional[datetime] = None)
 
 
 def refresh_chat(db_path: str, chat_id: int, *, model: Optional[str] = None,
-                 use_llm: bool = True) -> dict:
+                 use_llm: bool = True, keep_alive: Optional[str] = None) -> dict:
     """Rebuild the profile of one chat."""
     people = participants(db_path, chat_id)
     threads = open_threads(db_path, chat_id)
@@ -319,7 +320,7 @@ def refresh_chat(db_path: str, chat_id: int, *, model: Optional[str] = None,
     data = None
     if use_llm and threads:
         samples = _thread_samples(db_path, [t["thread_id"] for t in threads])
-        data = _ask_model(title, people, threads, samples, model)
+        data = _ask_model(title, people, threads, samples, model, keep_alive=keep_alive)
 
     valid = _valid_thread_ids(threads)
     summary = None
@@ -385,7 +386,13 @@ def refresh_chat(db_path: str, chat_id: int, *, model: Optional[str] = None,
 
 def refresh_all(db_path: str, *, dry_run: bool = True, force: bool = False,
                 chat_id: Optional[int] = None, model: Optional[str] = None,
-                use_llm: bool = True) -> dict:
+                use_llm: bool = True, limit: Optional[int] = None,
+                should_stop: Optional[Callable[[], bool]] = None,
+                keep_alive: Optional[str] = None) -> dict:
+    """Rebuild the profiles of chats past their threshold.
+
+    ``limit`` caps the chats per run, ``should_stop`` is asked before each chat (the
+    scheduler's busy gate), ``keep_alive`` goes to the local model."""
     with get_db_connection(db_path) as conn:
         if chat_id is not None:
             chats = [chat_id]
@@ -399,7 +406,14 @@ def refresh_all(db_path: str, *, dry_run: bool = True, force: bool = False,
     if dry_run:
         return {"dry_run": True, "chats": len(chats), "due": len(due), "chat_ids": due}
 
-    results = [refresh_chat(db_path, c, model=model, use_llm=use_llm) for c in due]
+    if limit:
+        due = due[:limit]
+    results = []
+    for c in due:
+        if should_stop is not None and should_stop():
+            break
+        results.append(refresh_chat(db_path, c, model=model, use_llm=use_llm,
+                                    keep_alive=keep_alive))
     return {"dry_run": False, "refreshed": len(results),
             "degraded": sum(1 for r in results if r["degraded"]), "chats": results}
 
@@ -462,9 +476,21 @@ def main(argv: Optional[list] = None) -> int:
 
     args = p.parse_args(argv)
     if args.command == "refresh":
-        return _print(refresh_all(args.db, dry_run=args.dry_run, force=args.force,
-                                  chat_id=args.chat, model=args.model,
-                                  use_llm=not args.no_llm))
+        def _refresh():
+            return refresh_all(args.db, dry_run=args.dry_run, force=args.force,
+                               chat_id=args.chat, model=args.model,
+                               use_llm=not args.no_llm)
+        if args.dry_run:
+            return _print(_refresh())
+        # The same journal as the scheduler (app/services/passes.py): the pulse sees
+        # manual runs and the two never refresh at once.
+        from app.services import passes
+        ran, res = passes.run_cli(args.db, "chat_context", _refresh,
+                                  done=lambda r: r.get("refreshed", 0))
+        if not ran:
+            print(json.dumps({"error": "pass chat_context is already running"}))
+            return 1
+        return _print(res)
     return _print(get_context(args.db, args.chat) or {"error": "no profile yet"})
 
 

@@ -690,7 +690,7 @@ def dedup(db_path: str, *, dry_run: bool = False, threshold: float = DEDUP_THRES
         rows = _rows(conn,
                      "SELECT ai.id, ai.task, ai.owner_entity_id, ai.owner_name, "
                      "COALESCE(t.meeting_date, substr(t.created_at,1,10)) AS anchor, "
-                     "ai.decided_at "
+                     "ai.decided_at, ai.backlog "
                      "FROM action_items ai LEFT JOIN transcriptions t ON t.id = ai.transcription_id "
                      "WHERE ai.status IN ('open', 'proposed') AND ai.dup_of IS NULL "
                      "AND t.deleted_at IS NULL ORDER BY ai.id")
@@ -719,7 +719,10 @@ def dedup(db_path: str, *, dry_run: bool = False, threshold: float = DEDUP_THRES
                 if len(group) < 2:
                     continue
                 stats["groups"] += 1
+                # A fresh row beats a backlog twin (S4): the backlog one would sit out of
+                # the daily deck, and the repeat must not hide the task that is alive.
                 canonical = max(group, key=lambda r: (r["decided_at"] is not None,
+                                                      not r["backlog"],
                                                       (r["anchor"] or ""), r["id"]))
                 for r in group:
                     if r["id"] != canonical["id"] and r["decided_at"] is None:
@@ -944,7 +947,8 @@ def _scope_clauses(category_id: Optional[int], tags: Optional[list[str]],
 def _commitments_filter(*, window: str, owner: Optional[str], category_id: Optional[int],
                         status: str, include_dups: bool, today: Optional[date],
                         tags: Optional[list[str]] = None, since: Optional[str] = None,
-                        until: Optional[str] = None) -> tuple[str, list]:
+                        until: Optional[str] = None,
+                        backlog: Optional[bool] = None) -> tuple[str, list]:
     """Conditions for selecting tasks — shared by the listing and the counter.
 
     Extracted so `count_commitments` counts EXACTLY the same set that
@@ -963,6 +967,9 @@ def _commitments_filter(*, window: str, owner: Optional[str], category_id: Optio
         params.append(status)
     if not include_dups:
         where.append("ai.dup_of IS NULL")
+    if backlog is not None:
+        where.append("ai.backlog = ?")
+        params.append(1 if backlog else 0)
     if owner:
         # The third branch is graph aliases. After entities are merged a person lives under
         # ONE canonical name, and all their other spellings become aliases: for
@@ -996,7 +1003,7 @@ def count_commitments(db_path: str, *, window: str = "this_week", owner: Optiona
                       category_id: Optional[int] = None, status: str = "open",
                       include_dups: bool = False, today: Optional[date] = None,
                       tags: Optional[list[str]] = None, since: Optional[str] = None,
-                      until: Optional[str] = None) -> int:
+                      until: Optional[str] = None, backlog: Optional[bool] = None) -> int:
     """How many tasks are ACTUALLY in the window — without the listing limit.
 
     Needed so that next to a truncated list there is not only "total tasks" but also
@@ -1010,7 +1017,8 @@ def count_commitments(db_path: str, *, window: str = "this_week", owner: Optiona
         window = "this_week"
     where_sql, params = _commitments_filter(
         window=window, owner=owner, category_id=category_id, status=status,
-        include_dups=include_dups, today=today, tags=tags, since=since, until=until)
+        include_dups=include_dups, today=today, tags=tags, since=since, until=until,
+        backlog=backlog)
     sql = ("SELECT COUNT(*) AS n FROM action_items ai "
            "LEFT JOIN transcriptions t ON t.id = ai.transcription_id "
            "LEFT JOIN entities e ON e.id = ai.owner_entity_id "
@@ -1058,7 +1066,8 @@ def list_commitments(db_path: str, *, window: str = "this_week", owner: Optional
                      include_dups: bool = False, limit: int = 50,
                      today: Optional[date] = None,
                      tags: Optional[list[str]] = None, since: Optional[str] = None,
-                     until: Optional[str] = None) -> list[dict]:
+                     until: Optional[str] = None,
+                     backlog: Optional[bool] = None) -> list[dict]:
     """Tasks by window/owner/direction. Returns both the raw phrase and the date.
 
     `tags` — tag names (OR); together with `category_id` — intersection (AND).
@@ -1068,7 +1077,8 @@ def list_commitments(db_path: str, *, window: str = "this_week", owner: Optional
         window = "this_week"
     where_sql, params = _commitments_filter(
         window=window, owner=owner, category_id=category_id, status=status,
-        include_dups=include_dups, today=today, tags=tags, since=since, until=until)
+        include_dups=include_dups, today=today, tags=tags, since=since, until=until,
+        backlog=backlog)
 
     sql = (
         _ITEM_SELECT
@@ -1096,7 +1106,8 @@ def commitments_coverage(db_path: str, *, owner: Optional[str] = None,
                          category_id: Optional[int] = None,
                          status: str = "open",
                          tags: Optional[list[str]] = None, since: Optional[str] = None,
-                         until: Optional[str] = None) -> dict:
+                         until: Optional[str] = None,
+                         backlog: Optional[bool] = None) -> dict:
     """Denominator for the windows: how many tasks have a date at all and how many do not.
 
     The windows `this_week`/`overdue`/`soon` filter on `due_date`, which exists in only
@@ -1124,6 +1135,9 @@ def commitments_coverage(db_path: str, *, owner: Optional[str] = None,
     if status and status != "all":
         where.append("ai.status = ?")
         params.append(status)
+    if backlog is not None:
+        where.append("ai.backlog = ?")
+        params.append(1 if backlog else 0)
     if owner:
         where.append("(e.canonical_name LIKE ? OR ai.owner_name LIKE ? OR EXISTS("
                      "SELECT 1 FROM entity_aliases ea "
@@ -1249,7 +1263,8 @@ def dropped_commitments(db_path: str, *, days: int = 30, limit: int = 20,
                 continue
             if hit == 0:
                 per_meeting[r["tid"]] = per_meeting.get(r["tid"], 0) + 1
-                out.append({"id": r["id"], "task": r["task"], "owner": r["owner"],
+                out.append({"id": r["id"], "transcription_id": r["tid"],
+                            "task": r["task"], "owner": r["owner"],
                             "owner_said": r["owner_said"],
                             "due_raw": r["due"], "due_date": r["due_date"],
                             "meeting": r["meeting"], "meeting_date": r["meeting_date"],
@@ -1470,6 +1485,10 @@ def weekly_digest(db_path: str, *, owner: Optional[str] = None, days_back: int =
 STATUSES = ("proposed", "open", "done", "cancelled", "stale", "rejected", "expired", "legacy")
 PROPOSAL_WINDOW_DAYS = 3      # from the first show to `expired` (Ask 5)
 PROPOSAL_BATCH = 10           # the daily batch (Ask 4)
+# tg-passes-pulse-1128 S4: a task from a thread silent this long is `backlog`: it never
+# expires on its own and takes at most BACKLOG_SLOTS of each batch, after the fresh ones.
+BACKLOG_DAYS = 14
+BACKLOG_SLOTS = 2
 STUCK_DAYS = 14               # approved and untouched this long -> Monday `stuck` (Ask 8)
 DECISION_ACTIONS = ("approve", "reject")
 STATUS_ACTIONS = ("done", "cancelled", "open", "approve", "reject", "edit")
@@ -1660,12 +1679,14 @@ def expire_proposals(db_path: str, *, now: Optional[datetime] = None,
     `PROPOSAL_WINDOW_DAYS`+ days ago -> `expired`, one `expire` event each (`source='system'`).
 
     Never-shown rows wait: the window counts from the first show, not from extraction.
+    Backlog rows (`backlog = 1`) never expire on their own.
     `dry_run` counts only. -> `{"expired": n, "ids": [...], "dry_run": bool}`."""
     t = now or datetime.now()
     cutoff = _now_iso(t - timedelta(days=PROPOSAL_WINDOW_DAYS))
     at = _now_iso(t)
     with get_db_connection(db_path) as conn:
         rows = conn.execute(f"SELECT {_ROW_COLS} FROM action_items WHERE status = 'proposed' "
+                            "AND backlog = 0 "
                             "AND first_shown_at IS NOT NULL AND first_shown_at <= ? "
                             "ORDER BY id", (cutoff,)).fetchall()
         ids = [r["id"] for r in rows]
@@ -1680,23 +1701,45 @@ def expire_proposals(db_path: str, *, now: Optional[datetime] = None,
 
 
 def proposal_queue(db_path: str, *, limit: int = PROPOSAL_BATCH,
-                   exclude_ids: Iterable[int] = ()) -> list[dict]:
+                   exclude_ids: Iterable[int] = (),
+                   backlog: Optional[bool] = None) -> list[dict]:
     """Proposals in batch order (Ask 4): nearest `due_date` first, then undated by
     `importance` (high first), then id. Repeats (`dup_of`) are left out.
 
-    The row is the `list_commitments` row + `for_whom, confidence, importance, first_shown_at`."""
+    Backlog rows (tg-passes-pulse-1128 S4) never lead: every `PROPOSAL_BATCH` block holds
+    the fresh rows first and at most `BACKLOG_SLOTS` backlog rows, the most important
+    first; with no backlog the block is all fresh, and when fresh rows run out the rest of
+    the backlog follows. `backlog=True|False` returns only that side, in its own order.
+
+    The row is the `list_commitments` row + `for_whom, confidence, importance,
+    first_shown_at, backlog`."""
     excl = [int(x) for x in exclude_ids]
-    sql = (_ITEM_SELECT.replace("SELECT ", "SELECT ai.for_whom, ai.confidence, ai.importance, "
-                                "ai.first_shown_at, ", 1)
-           + "WHERE ai.status = 'proposed' AND ai.dup_of IS NULL AND t.deleted_at IS NULL ")
+    n = max(int(limit), 0)
+    base = (_ITEM_SELECT.replace("SELECT ", "SELECT ai.for_whom, ai.confidence, ai.importance, "
+                                 "ai.first_shown_at, ai.backlog, ", 1)
+            + "WHERE ai.status = 'proposed' AND ai.dup_of IS NULL AND t.deleted_at IS NULL ")
     params: list = []
     if excl:
-        sql += "AND ai.id NOT IN (%s) " % ",".join("?" * len(excl))
+        base += "AND ai.id NOT IN (%s) " % ",".join("?" * len(excl))
         params += excl
-    sql += "ORDER BY ai.due_date IS NULL, ai.due_date, ai.importance DESC, ai.id LIMIT ?"
-    params.append(max(int(limit), 0))
+    fresh_sql = (base + "AND ai.backlog = 0 "
+                 "ORDER BY ai.due_date IS NULL, ai.due_date, ai.importance DESC, ai.id LIMIT ?")
+    back_sql = (base + "AND ai.backlog = 1 "
+                "ORDER BY ai.importance DESC, ai.due_date IS NULL, ai.due_date, ai.id LIMIT ?")
     with get_db_connection(db_path) as conn:
-        return [dict(r) for r in _rows(conn, sql, params)]
+        fresh = [] if backlog is True else [dict(r) for r in _rows(conn, fresh_sql, params + [n])]
+        back = [] if backlog is False else [dict(r) for r in _rows(conn, back_sql, params + [n])]
+    if backlog is not None:
+        return (back if backlog else fresh)[:n]
+    out: list[dict] = []
+    per_block = PROPOSAL_BATCH - BACKLOG_SLOTS
+    while fresh and len(out) < n:
+        out += fresh[:per_block]
+        del fresh[:per_block]
+        out += back[:BACKLOG_SLOTS]
+        del back[:BACKLOG_SLOTS]
+    out += back
+    return out[:n]
 
 
 def unlegacy(db_path: str, *, dry_run: bool = False) -> int:

@@ -2400,18 +2400,28 @@
         if (run) run.innerHTML = `<div class="rc-run__hint rc-mono" style="margin-top:12px"><i class="fa-solid fa-spinner fa-spin"></i> ${R.t('capture.rec.saving')}</div>`;
         applyPendingRestore(ctx, S);
 
-        const savePayload = { name: name.trim() };
+        // The direction goes with the save (not only with /api/transcribe), so an untranscribed
+        // call is on its row and found by the direction filter. `transcribe` tells the server to keep
+        // its autosave armed as a safety net until a transcript exists (recording-save-cache-1202).
+        const savePayload = { name: name.trim(), transcribe: want };
         if (description) savePayload.description = description;
+        if (cat) savePayload.category_id = cat;
+        const saveUrl = '/api/recording/' + sid + '/save';
         let sb;
         try {
-            sb = await R.api.post('/api/recording/' + sid + '/save', savePayload);
+            sb = await R.api.post(saveUrl, savePayload);
         } catch (err) {
             // Finalize took longer than the deadline (504) → the recording is auto-registered anyway
-            // on the server. We do not block — we lead to the Audio library, where it will appear.
+            // on the server. We do not block — we lead to the Audio library, where it will appear —
+            // and save once more in the background: when it lands, the transcription still starts.
+            // A second failure is covered by the server autosave the save left armed.
             if (err && err.status === 504) {
                 UI.toast(R.t('capture.rec.savingBg'), 'info');
                 dropSession(S);
                 if (ctx.isCurrent()) afterDrop(ctx, () => { reset(); R.router.navigate('/audio'); });
+                R.api.post(saveUrl, savePayload)
+                    .then(again => { if (want) startTranscription(again, model, lang, cat); })
+                    .catch(e2 => UI.toast(R.t('capture.rec.errorWith', { error: (e2 && e2.message) || '' }), 'error'));
                 return;
             }
             UI.toast(R.t('capture.rec.errorWith', { error: (err && err.message) || '' }), 'error');
@@ -2432,21 +2442,30 @@
         // sees the recording in the Audio library with a status right away — nothing "disappears".
         // Another save screen of the same recording (the notification opened a second tab) already
         // saved it and started the transcription: do not start a second one.
-        if (want && sb.download_id && !sb.already_saved) {
-            const fd = new FormData();
-            fd.append('source_type', 'library');
-            fd.append('audio_download_id', String(sb.download_id));
-            fd.append('model', model);
-            fd.append('language', lang);
-            if (cat) fd.append('category_id', cat);
-            R.api.transcribe(fd).catch(() => { /* background; the status is visible in the Audio library */ });
-            UI.toast(R.t('capture.rec.transcribingBg'), 'info');
-        }
+        if (want) startTranscription(sb, model, lang, cat);
 
         dropSession(S);
         if (!ctx.isCurrent()) return;
         // Other recordings are still going → we stay on the recording screen; otherwise — as before.
         afterDrop(ctx, () => { reset(); R.router.navigate('/audio'); });
+    }
+
+    // The background transcription of a saved recording. A failure is shown, not swallowed: the
+    // server autosave the save left armed retries it, but the owner must know the first try failed.
+    // 409 means it is already being transcribed (the server autosave or another tab got there first).
+    function startTranscription(sb, model, lang, cat) {
+        if (!sb || !sb.download_id || sb.already_saved) return;
+        const fd = new FormData();
+        fd.append('source_type', 'library');
+        fd.append('audio_download_id', String(sb.download_id));
+        fd.append('model', model);
+        fd.append('language', lang);
+        if (cat) fd.append('category_id', cat);
+        R.api.transcribe(fd).catch(err => {
+            if (err && err.status === 409) return;
+            UI.toast(R.t('capture.rec.errorWith', { error: (err && err.message) || '' }), 'error');
+        });
+        UI.toast(R.t('capture.rec.transcribingBg'), 'info');
     }
 
     async function discard(ctx) {

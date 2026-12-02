@@ -1033,6 +1033,16 @@ def test_undo_restores_status_and_due_and_is_logged(db: str):
     assert res["status"] == "open" and _events(db)[-1]["undo_of"] == ev["event_id"]
 
 
+@pytest.mark.parametrize("status", ["proposed", "expired", "rejected", "legacy"])
+def test_done_straight_from_a_proposal_and_undo_brings_it_back(db: str, status: str):
+    """The Tasks screen's Done button on a proposal row: already done, no approve first."""
+    aid = _item(db, status=status)
+    ev = cm.apply_action(db, aid, "done", source="web", actor="web")
+    assert _state(db, aid)["status"] == "done" == ev["status"]
+    res = cm.undo_action(db, ev["event_id"], source="web", actor="web")
+    assert _state(db, aid)["status"] == status == res["status"]
+
+
 def test_undo_only_the_last_action(db: str):
     aid = _item(db)
     first = cm.apply_action(db, aid, "done", source="bot")
@@ -1093,3 +1103,96 @@ def test_task_action_errors_come_from_the_catalog(db: str):
         cm.apply_action(db, aid, "bogus", source="bot")
     assert str(exc.value) == tr("svc_tasks.err.unknownAction", lang="uk", action="bogus")
     assert tr("svc_tasks.err.unknownAction", lang="en", action="bogus") == "unknown action: bogus"
+
+
+# ============================================================
+# Backlog proposals (tg-passes-pulse-1128 S4)
+# ============================================================
+
+def _proposals(db: str, rows: list[dict]) -> list[int]:
+    with get_db_connection(db) as conn:
+        conn.execute("INSERT OR IGNORE INTO transcriptions (id, source_type, source_name) "
+                     "VALUES (1, 'telegram', 'chat')")
+        ids = []
+        for r in rows:
+            cols = {"transcription_id": 1, "task": "Task", "status": "proposed", **r}
+            ids.append(conn.execute(
+                f"INSERT INTO action_items ({', '.join(cols)}) "
+                f"VALUES ({', '.join('?' * len(cols))})", tuple(cols.values())).lastrowid)
+        conn.commit()
+    return ids
+
+
+def test_backlog_proposal_never_expires(db: str):
+    from datetime import datetime
+    shown = "2026-10-01T09:00:00"
+    fresh, back = _proposals(db, [{"task": "fresh", "first_shown_at": shown},
+                                  {"task": "old", "first_shown_at": shown, "backlog": 1}])
+    res = cm.expire_proposals(db, now=datetime(2026, 11, 28, 12, 0))
+    assert res["ids"] == [fresh]
+    with get_db_connection(db) as conn:
+        assert conn.execute("SELECT status FROM action_items WHERE id = ?",
+                            (back,)).fetchone()[0] == "proposed"
+
+
+def test_queue_gives_two_of_ten_slots_to_the_most_important_backlog(db: str):
+    fresh = _proposals(db, [{"task": f"fresh {i}", "importance": 1,
+                             "due_date": f"2026-12-{10 + i:02d}" if i < 3 else None}
+                            for i in range(12)])
+    back = _proposals(db, [{"task": f"old {i}", "importance": i, "backlog": 1,
+                            "due_date": "2026-08-01"} for i in range(5)])
+    ids = [r["id"] for r in cm.proposal_queue(db, limit=10)]
+    assert ids[:8] == fresh[:8], "fresh first, past-due backlog does not jump the queue"
+    assert ids[8:] == [back[4], back[3]], "then the two most important backlog tasks"
+    assert all("backlog" in r for r in cm.proposal_queue(db, limit=1))
+
+
+def test_queue_without_backlog_fills_with_fresh(db: str):
+    fresh = _proposals(db, [{"task": f"fresh {i}"} for i in range(12)])
+    assert [r["id"] for r in cm.proposal_queue(db, limit=10)] == fresh[:10]
+
+
+def test_queue_filters_backlog_when_asked(db: str):
+    fresh = _proposals(db, [{"task": "fresh"}])
+    back = _proposals(db, [{"task": "old low", "backlog": 1, "importance": 0},
+                           {"task": "old high", "backlog": 1, "importance": 2}])
+    assert [r["id"] for r in cm.proposal_queue(db, backlog=True)] == [back[1], back[0]]
+    assert [r["id"] for r in cm.proposal_queue(db, backlog=False)] == fresh
+
+
+def test_dedup_keeps_the_fresh_row_over_a_backlog_twin(db: str):
+    with get_db_connection(db) as conn:
+        conn.execute("INSERT INTO transcriptions (id, source_type, source_name, meeting_date) "
+                     "VALUES (7, 'telegram', 'chat', '2026-09-01')")
+        conn.commit()
+    _proposals(db, [])
+    with get_db_connection(db) as conn:
+        # The fresh task sits on an early message of a long thread: its anchor is older.
+        conn.execute("UPDATE transcriptions SET meeting_date = '2026-08-01' WHERE id = 1")
+        conn.commit()
+    fresh, back = _proposals(db, [
+        {"task": "Надіслати кошторис партнерам", "owner_name": "Юля", "transcription_id": 1},
+        {"task": "Надіслати кошторис партнерам", "owner_name": "Юля", "transcription_id": 7,
+         "backlog": 1}])
+    cm.dedup(db)
+    with get_db_connection(db) as conn:
+        dups = dict(conn.execute("SELECT id, dup_of FROM action_items").fetchall())
+    assert dups == {fresh: None, back: fresh}
+
+
+def test_mcp_list_action_items_lists_backlog_when_asked(db: str, monkeypatch):
+    import mcp_server as m
+    monkeypatch.setattr(m, "DB_PATH", db)
+    fresh = _proposals(db, [{"task": "fresh"}])
+    back = _proposals(db, [{"task": "old", "backlog": 1}])
+    out = m.list_action_items(status="proposed", backlog=True)
+    assert [i["id"] for i in out["items"]] == back
+    assert out["items"][0]["backlog"] == 1
+    assert out["coverage"]["window_matched"] == 1
+    out = m.list_action_items(status="proposed", backlog=False)
+    assert [i["id"] for i in out["items"]] == fresh
+    with get_db_connection(db) as conn:
+        conn.execute("UPDATE action_items SET status = 'open' WHERE id = ?", (back[0],))
+        conn.commit()
+    out = m.list_action_items(status="open", window="all", backlog=True)
+    assert [i["id"] for i in out["items"]] == back

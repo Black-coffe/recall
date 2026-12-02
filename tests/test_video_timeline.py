@@ -214,6 +214,7 @@ def test_mcp_get_frame_returns_image_content(monkeypatch):
     monkeypatch.setattr(m, '_api', lambda *a, **k: json.loads(json.dumps(fake)))
     # the private filter (mcp-visual-privacy) is tested separately in test_mcp_visual_privacy; no DB here
     monkeypatch.setattr(m._privacy, 'private_tids', lambda *a, **k: set())
+    monkeypatch.setattr(m._privacy, 'private_records', lambda *a, **k: set())
     monkeypatch.setattr(m._privacy, 'stop_words', lambda: [])
     monkeypatch.setenv('RECALL_MCP_VISUAL', 'images')
     out = m.get_frame(5, t=3.0)

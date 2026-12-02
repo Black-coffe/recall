@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from werkzeug.utils import secure_filename
@@ -199,6 +199,34 @@ def _manifest_participants(sid: Optional[str]) -> list:
         return []
 
 
+def _local_day(utc_stamp) -> Optional[str]:
+    """Local ``YYYY-MM-DD`` of a UTC ``created_at`` (the CURRENT_TIMESTAMP form); None if unreadable."""
+    if not utc_stamp:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(utc_stamp).strip().replace(' ', 'T'))
+    except ValueError:
+        logger.debug("unreadable created_at %r - meeting_date left to enrichment", utc_stamp)
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone().date().isoformat()
+
+
+def _utc_stamp(utc_stamp) -> Optional[str]:
+    """A ``created_at`` normalised to the CURRENT_TIMESTAMP form (UTC); None if unreadable."""
+    if not utc_stamp:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(utc_stamp).strip().replace(' ', 'T'))
+    except ValueError:
+        logger.debug("unreadable created_at %r - transcript dated now", utc_stamp)
+        return None
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+    return moment.strftime('%Y-%m-%d %H:%M:%S')
+
+
 def _resolve_library(p: TranscribeParams):
     audio_id = p.source_ref
     if audio_id is None or audio_id == '':
@@ -227,6 +255,10 @@ def _resolve_library(p: TranscribeParams):
     if inherited == 'recording':
         meta['library_recording_sid'] = row['recording_session_id'] if 'recording_session_id' in keys else None
         meta['participants'] = _manifest_participants(meta['library_recording_sid'])
+        # A call transcribed later (a recovered one) keeps the day it was recorded.
+        meta['meeting_date'] = _local_day(row['created_at'] if 'created_at' in keys else None)
+        # Library shows and sorts by the transcript's created_at: the recording's moment, not today.
+        meta['recorded_at'] = _utc_stamp(row['created_at'] if 'created_at' in keys else None)
     if inherited == 'youtube':
         meta['youtube_info'] = {
             'video_id': row['youtube_id'],
@@ -473,8 +505,10 @@ def run(params: TranscribeParams, resolved: Optional[tuple] = None, *, job=None,
                          (source_type, source_name, source_url, youtube_id, youtube_title,
                           youtube_author, youtube_duration, youtube_thumbnail, file_path,
                           transcript_text, language, model_used, processing_time, segments,
-                          category_id, content_hash, duplicate_of, title, description)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', (
+                          category_id, content_hash, duplicate_of, title, description,
+                          meeting_date, created_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                                 COALESCE(?, CURRENT_TIMESTAMP))''', (
                 source_type, source_name,
                 youtube_info.get('original_url') if source_type == 'youtube' else None,
                 youtube_info.get('video_id') if source_type == 'youtube' else None,
@@ -485,6 +519,7 @@ def run(params: TranscribeParams, resolved: Optional[tuple] = None, *, job=None,
                 filepath, result['text'], result['language'], model_name,
                 processing_time, json.dumps(result['segments']),
                 category_id, text_hash, duplicate_of, record_title, record_description,
+                meta.get('meeting_date'), meta.get('recorded_at'),
             ))
             transcription_id = c.lastrowid
             result['transcription_id'] = transcription_id
