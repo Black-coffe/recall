@@ -388,3 +388,70 @@ def test_sequential_hotwords_never_overflow_decoding_length(faster):
 def test_batched_and_initial_prompt_keep_previous_text_default(faster):
     assert "condition_on_previous_text" not in faster(BATCHED, {"hotwords": ["Acmecorp"]})
     assert "condition_on_previous_text" not in faster(SEQ, {"initial_prompt": ["Acmecorp"]})
+
+
+def test_a_pass_queued_behind_another_reports_waiting_with_the_holder(monkeypatch, tmp_path: Path):
+    """The upload page shows «waiting for the GPU: <file>»: a pass that cannot take the
+    semaphore reports status "waiting" with the file holding it, then "processing" once in."""
+    first_in = threading.Event()
+    release = threading.Event()
+
+    def transcribe_fn(handle, audio_path, language, task, progress_callback=None):
+        if audio_path.endswith("подкаст.wav"):
+            first_in.set()
+            release.wait(timeout=5)
+        return {"text": "ok", "segments": [], "language": language}
+
+    m = _make_manager_with_env(monkeypatch, None, transcribe_fn)
+    long_one = tmp_path / "подкаст.wav"
+    call = tmp_path / "дзвінок.wav"
+    long_one.write_bytes(b"\x00")
+    call.write_bytes(b"\x00")
+
+    t1 = threading.Thread(target=lambda: m.transcribe_with_progress(str(long_one), model_name="tiny"))
+    t1.start()
+    assert first_in.wait(timeout=5)
+
+    events: list = []
+
+    def on_progress(info):
+        events.append(dict(info))
+        if info.get("status") == "waiting":
+            release.set()
+
+    result = m.transcribe_with_progress(str(call), model_name="tiny", progress_callback=on_progress)
+    t1.join(timeout=5)
+
+    assert result.get("text") == "ok", result
+    statuses = [e.get("status") for e in events]
+    assert statuses[:2] == ["waiting", "processing"], statuses
+    assert events[0]["busy_with"] == "подкаст.wav"
+    assert m._inference_holder is None
+
+
+def test_a_free_gpu_reports_no_waiting(monkeypatch, tmp_path: Path):
+    m = _make_manager_with_env(monkeypatch, None,
+                               lambda h, p, lang, task, progress_callback=None:
+                               {"text": "ok", "segments": [], "language": lang})
+    audio = tmp_path / "дзвінок.wav"
+    audio.write_bytes(b"\x00")
+    events: list = []
+    m.transcribe_with_progress(str(audio), model_name="tiny", progress_callback=events.append)
+    assert "waiting" not in [e.get("status") for e in events]
+
+
+def test_a_pass_that_loads_the_model_reports_loading_first(monkeypatch, tmp_path: Path):
+    """After an idle unload the next pass loads the model again; the upload page shows it."""
+    m = _make_manager_with_env(monkeypatch, None,
+                               lambda h, p, lang, task, progress_callback=None:
+                               {"text": "ok", "segments": [], "language": lang})
+    audio = tmp_path / "дзвінок.wav"
+    audio.write_bytes(b"\x00")
+    events: list = []
+    m.transcribe_with_progress(str(audio), model_name="tiny", progress_callback=events.append)
+    assert events[0].get("status") == "loading", events
+    assert events[0].get("model") == "tiny"
+
+    events.clear()
+    m.transcribe_with_progress(str(audio), model_name="tiny", progress_callback=events.append)
+    assert "loading" not in [e.get("status") for e in events], "a cached model loads nothing"

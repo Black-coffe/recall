@@ -1,7 +1,7 @@
 """Tests of the local cross-encoder reranker (T6.4, Wave 4).
 
 The model is NEVER loaded in tests (neither bge-reranker-v2-m3 nor any
-torch model at all); _get_model is mocked with a Fake object (pattern from
+torch model at all); the model slot holds a Fake object (pattern from
 test_copilot_dispatcher.py). We check: re-ranking by the mock score,
 graceful degradation when the model is unavailable/fails, "raw" order on
 empty input.
@@ -32,7 +32,7 @@ class FakeCrossEncoder:
 @pytest.fixture(autouse=True)
 def _reset_module_state(monkeypatch):
     """Every test is isolated from the lazy singleton and the "warned once" state."""
-    monkeypatch.setattr(reranker, "_model", None)
+    monkeypatch.setattr(reranker._slot, "model", None)
     monkeypatch.setattr(reranker, "_warned_unavailable", False)
     yield
 
@@ -77,7 +77,7 @@ def test_rerank_reorders_by_mock_score(monkeypatch):
     monkeypatch.setattr(reranker, "is_available", lambda: True)
     fake = FakeCrossEncoder({"низька релевантність": 0.1, "висока релевантність": 0.9,
                              "середня релевантність": 0.5})
-    monkeypatch.setattr(reranker, "_get_model", lambda: fake)
+    monkeypatch.setattr(reranker._slot, "model", fake)
 
     candidates = [
         {"id": 1, "text": "низька релевантність"},
@@ -98,7 +98,7 @@ def test_rerank_reorders_by_mock_score(monkeypatch):
 def test_rerank_custom_text_key(monkeypatch):
     monkeypatch.setattr(reranker, "is_available", lambda: True)
     fake = FakeCrossEncoder({"foo": 1.0, "bar": 0.0})
-    monkeypatch.setattr(reranker, "_get_model", lambda: fake)
+    monkeypatch.setattr(reranker._slot, "model", fake)
 
     candidates = [{"id": 1, "body": "bar"}, {"id": 2, "body": "foo"}]
     out = reranker.rerank("q", candidates, text_key="body")
@@ -113,7 +113,7 @@ def test_rerank_custom_text_key(monkeypatch):
 def test_rerank_model_failure_returns_unchanged(monkeypatch, caplog):
     monkeypatch.setattr(reranker, "is_available", lambda: True)
     fake = FakeCrossEncoder({}, fail=True)
-    monkeypatch.setattr(reranker, "_get_model", lambda: fake)
+    monkeypatch.setattr(reranker._slot, "model", fake)
 
     candidates = [{"id": 1, "text": "a"}, {"id": 2, "text": "b"}]
     with caplog.at_level(logging.WARNING):

@@ -1835,6 +1835,21 @@ audio.rc-audio { width: 100%; margin-bottom: var(--rc-4); }
 /* Saved searches row (Library): saved filters as quick-apply chips. */
 .rc-savedrow { display: flex; align-items: center; flex-wrap: wrap; gap: var(--rc-2); margin-bottom: var(--rc-3); }
 .rc-savedrow:empty { display: none; }
+/* Library: saved calls whose transcript is not written yet (they are not records until then). */
+.rc-pending {
+    display: grid; gap: var(--rc-1, 4px); margin-bottom: var(--rc-3);
+    padding: var(--rc-2) var(--rc-3); border: 1px dashed var(--rc-hairline); border-radius: var(--rc-r-1);
+}
+.rc-pending__head { font-size: var(--rc-t-xs); letter-spacing: .08em; text-transform: uppercase; color: var(--rc-ink-2); }
+.rc-pending__row {
+    display: flex; align-items: center; gap: var(--rc-2); padding: var(--rc-1, 4px) 0;
+    color: var(--rc-ink); text-decoration: none;
+}
+.rc-pending__row:hover .rc-pending__name { text-decoration: underline; }
+.rc-pending__row > i { color: var(--rc-ink-2); }
+.rc-pending__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-pending__status { font-size: var(--rc-t-xs); color: var(--rc-ink-2); white-space: nowrap; }
+.rc-pending__hint { font-size: var(--rc-t-xs); color: var(--rc-ink-2); }
 .rc-savedrow__lbl { color: var(--rc-ink-3); font-size: var(--rc-t-xs); text-transform: uppercase; letter-spacing: 0.04em; }
 .rc-saved {
     display: inline-flex; align-items: stretch; border: 1px solid var(--rc-hairline);

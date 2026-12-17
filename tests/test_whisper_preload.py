@@ -34,7 +34,19 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv('RECALL_PRELOAD_WHISPER_MODEL', raising=False)
 
 
-def test_preload_enabled_defaults_true():
+@pytest.fixture()
+def enabled(monkeypatch):
+    """Preload is off by default (2026-12-17); the warm-up tests switch it on."""
+    monkeypatch.setenv('RECALL_PRELOAD_WHISPER', '1')
+
+
+def test_preload_is_off_by_default():
+    """large-v3 is no longer loaded at boot: it held VRAM before anything asked for it."""
+    assert whisper_preload.preload_enabled() is False
+
+
+def test_preload_enabled_when_flag_is_1(monkeypatch):
+    monkeypatch.setenv('RECALL_PRELOAD_WHISPER', '1')
     assert whisper_preload.preload_enabled() is True
 
 
@@ -53,7 +65,7 @@ def test_resolve_preload_model_env_override(monkeypatch):
     assert whisper_preload.resolve_preload_model() == 'medium'
 
 
-def test_start_background_preload_calls_load_model_with_resolved_model():
+def test_start_background_preload_calls_load_model_with_resolved_model(enabled):
     manager = _FakeWhisperManager()
     thread = whisper_preload.start_background_preload(manager, model_name='small')
     assert thread is not None
@@ -61,7 +73,7 @@ def test_start_background_preload_calls_load_model_with_resolved_model():
     assert manager.calls == ['small']
 
 
-def test_start_background_preload_uses_env_model_when_not_passed(monkeypatch):
+def test_start_background_preload_uses_env_model_when_not_passed(monkeypatch, enabled):
     monkeypatch.setenv('RECALL_PRELOAD_WHISPER_MODEL', 'tiny')
     manager = _FakeWhisperManager()
     thread = whisper_preload.start_background_preload(manager)
@@ -83,7 +95,7 @@ def test_start_background_preload_noop_when_flag_is_0(monkeypatch):
     assert manager.calls == []
 
 
-def test_start_background_preload_swallows_exceptions_and_logs_warning(caplog):
+def test_start_background_preload_swallows_exceptions_and_logs_warning(caplog, enabled):
     manager = _FakeWhisperManager(raise_error=RuntimeError('GPU OOM'))
     with caplog.at_level(logging.WARNING):
         thread = whisper_preload.start_background_preload(manager, model_name='medium')
@@ -93,7 +105,7 @@ def test_start_background_preload_swallows_exceptions_and_logs_warning(caplog):
     assert any('failed to warm up' in r.message for r in caplog.records)
 
 
-def test_start_background_preload_does_not_block_caller():
+def test_start_background_preload_does_not_block_caller(enabled):
     manager = _FakeWhisperManager(delay=0.3)
     t0 = time.time()
     thread = whisper_preload.start_background_preload(manager, model_name='base')
@@ -131,7 +143,7 @@ class _GatedFakeManager:
         return self._models[model_name]
 
 
-def test_start_tracked_preload_reports_loading_then_ready(monkeypatch):
+def test_start_tracked_preload_reports_loading_then_ready(monkeypatch, enabled):
     monkeypatch.setenv('RECALL_PRELOAD_WHISPER_MODEL', 'medium')
     manager = _GatedFakeManager()
     робота: dict = {}
@@ -146,7 +158,7 @@ def test_start_tracked_preload_reports_loading_then_ready(monkeypatch):
     assert робота['whisper'] == {'preload': 'ready', 'model': 'medium'}
 
 
-def test_start_tracked_preload_reports_failed_when_load_model_raises(monkeypatch):
+def test_start_tracked_preload_reports_failed_when_load_model_raises(monkeypatch, enabled):
     monkeypatch.setenv('RECALL_PRELOAD_WHISPER_MODEL', 'medium')
     manager = _GatedFakeManager(raise_error=RuntimeError('GPU OOM'))
     робота: dict = {}

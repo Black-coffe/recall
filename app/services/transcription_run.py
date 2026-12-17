@@ -17,7 +17,7 @@ import shutil
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -118,7 +118,9 @@ def _extract_if_video(filepath: str, original_name: str, upload_dir: str, timest
     if not is_video_file(original_name):
         return filepath
     logger.info(f"Video file detected: {original_name}")
-    audio_filepath = os.path.join(upload_dir, f"{timestamp}_extracted_audio.mp3")
+    # Named after the video file itself: two videos saved in the same second get two audio files.
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    audio_filepath = os.path.join(upload_dir, f"{stem}_extracted_audio.mp3")
     if not _extract_audio_raw(filepath, audio_filepath, add_log=None):
         if os.path.exists(filepath):
             os.remove(filepath)
@@ -180,6 +182,15 @@ def _resolve_recording(p: TranscribeParams):
     final_mp3 = manifest.get('final_mp3_path')
     if not final_mp3 or not os.path.isfile(final_mp3):
         raise TranscribeError('NO_MEDIA', 400, tr('transcript.err.rec_mp3_missing'))
+    # A saved recording is a library row: transcribe it as that row, so the duplicate guard keyed
+    # by the row sees it. 2026-12-09: the save screen started /api/transcribe on the row and an
+    # MCP `transcribe(source=recording)` 8 s later ran a second full pass of the same 86-min call.
+    with get_db_connection(p.db_path) as conn:
+        lib = conn.execute(
+            'SELECT id, file_path FROM audio_downloads WHERE recording_session_id = ? '
+            'ORDER BY id LIMIT 1', (sid,)).fetchone()
+    if lib is not None and lib['file_path'] and os.path.isfile(lib['file_path']):
+        return _resolve_library(replace(p, source='library', source_ref=lib['id']))
     source_name = manifest.get('name') or manifest.get('auto_name') or sid
     meta = empty_source_meta('recording')
     # wave2-recording-calls-02: an empty form description inherits the recording's own.
@@ -392,13 +403,37 @@ def run(params: TranscribeParams, resolved: Optional[tuple] = None, *, job=None,
                             download_id, exc_info=True,
                         )
                 state.add_log(download_id, "transcribe", message, overall_progress, "processing")
+            status = progress_info.get('status')
             if library_audio_id is not None and registry is not None:
                 entry = registry.get(library_audio_id)
                 if entry is not None:
                     entry['progress'] = progress_value
+                    # The Library row shows the same stage as the upload page.
+                    if status == 'loading':
+                        entry['stage'] = 'loading_model'
+                    elif status == 'waiting':
+                        entry['stage'] = 'waiting_gpu'
+                    elif status == 'processing' and entry.get('stage') in ('waiting_gpu', 'loading_model'):
+                        entry['stage'] = 'transcribing'
             if job is not None:
+                if status == 'loading':
+                    # The model is not in memory (first use, or unloaded after idle): it loads now.
+                    job.meta['stage'] = 'loading_model'
+                    job.meta['loading_model'] = progress_info.get('model')
+                elif status == 'waiting':
+                    # Queued behind another pass on the GPU (whisper's semaphore).
+                    job.meta['stage'] = 'waiting_gpu'
+                    job.meta['busy_with'] = progress_info.get('busy_with')
+                    job.meta.pop('loading_model', None)
+                elif status == 'processing' and job.meta.get('stage') in ('waiting_gpu', 'loading_model'):
+                    job.meta['stage'] = 'transcribing'
+                    job.meta.pop('busy_with', None)
+                    job.meta.pop('loading_model', None)
+                if progress_info.get('vram_free_gb') is not None:
+                    job.meta['vram_free_gb'] = progress_info['vram_free_gb']
                 try:
-                    job.meta['progress'] = max(5, min(70, 5 + int(float(progress_value) * 65)))
+                    # whisper reports 0..100; the job spends 5..70 of its scale on it.
+                    job.meta['progress'] = max(5, min(70, 5 + int(float(progress_value) * 65 / 100)))
                 except (TypeError, ValueError):
                     logger.debug("unreadable whisper progress %r", progress_value)
             if progress is not None:
@@ -746,12 +781,16 @@ def _recording_refusal() -> TranscribeError:
     return TranscribeError('RECORDING_ACTIVE', 409, tr('transcript.err.transcribe_recording'))
 
 
-def submit(params: TranscribeParams) -> dict:
+def submit(params: TranscribeParams, resolved: Optional[tuple] = None) -> dict:
     """Queue the transcription; ``{"job_id", "created"}``. A refusal raises ``TranscribeError``.
 
     Library, recording and path sources are resolved here (a path is copied into the upload
-    folder before the job starts); a YouTube link is downloaded inside the job."""
-    if params.source not in ASYNC_SOURCES:
+    folder before the job starts); a YouTube link is downloaded inside the job. A ``file``
+    source is the upload page's file, already saved and resolved by the route (``resolved``)."""
+    if params.source == 'file':
+        if resolved is None:
+            raise TranscribeError('INVALID_ARGUMENT', 400, tr('transcript.err.async_source_invalid'))
+    elif params.source not in ASYNC_SOURCES:
         raise TranscribeError('INVALID_ARGUMENT', 400, tr('transcript.err.async_source_invalid'))
     if params.non_ui and recording_active():
         raise _recording_refusal()
@@ -760,7 +799,9 @@ def submit(params: TranscribeParams) -> dict:
     if not params.model or not _installed(params.model):
         raise TranscribeError('MODEL_NOT_INSTALLED', 400, tr('transcript.err.model_not_installed'))
 
-    key = _ref_key(params)
+    # An upload has no source_ref: it is keyed by its saved file, so a second upload in flight
+    # is its own job instead of joining the first one.
+    key = ('file', str(resolved[0])) if params.source == 'file' else _ref_key(params)
     with _inflight_lock:
         live = _active_job_id(key)
         if live:
@@ -770,7 +811,7 @@ def submit(params: TranscribeParams) -> dict:
             if not params.source_ref or not extract_youtube_id(str(params.source_ref)):
                 raise TranscribeError('INVALID_ARGUMENT', 400, tr('transcript.err.youtube_url_invalid'))
             resolved = None
-        else:
+        elif resolved is None:
             resolved = resolve(params)
         meta_src = resolved[2] if resolved is not None else None
         aid = meta_src['library_audio_id'] if meta_src else None

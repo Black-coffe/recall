@@ -45,7 +45,7 @@ class FakeBackend:
 def manager():
     m = ModernWhisperManager(force_cpu=True)
     m._backend = FakeBackend()
-    m._cache_size = 3  # the same default as WHISPER_MODEL_CACHE_SIZE in prod
+    m._cache_size = 2  # the same default as WHISPER_MODEL_CACHE_SIZE in prod
     return m
 
 

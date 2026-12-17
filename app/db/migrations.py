@@ -2619,5 +2619,18 @@ def init_database(db_path: str):
             raise
         logger.info("Migration v69: data_generation counter and triggers")
 
+    # === v70: index on transcriptions.file_path - the audio -> transcript link ===
+    # The Media library looks a transcript up by file_path for every audio row. Without the
+    # index each lookup read the whole table: 404 x 17.6k rows, 14-40 s per page (2026-12-10),
+    # past the 15 s the browser waits.
+    if current_version < 70:
+        tx_cols = {r[1] for r in c.execute("PRAGMA table_info(transcriptions)").fetchall()}
+        if 'file_path' in tx_cols:
+            c.execute('CREATE INDEX IF NOT EXISTS idx_transcriptions_file_path '
+                      'ON transcriptions(file_path)')
+        c.execute("INSERT OR IGNORE INTO schema_versions (version, description) VALUES "
+                  "(70, 'idx_transcriptions_file_path: audio to transcript lookup')")
+        logger.info("Migration v70: idx_transcriptions_file_path")
+
     conn.commit()
     conn.close()

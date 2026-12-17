@@ -150,3 +150,15 @@ def test_availability_reasons_are_translated(monkeypatch):
     monkeypatch.setenv("RECALL_UI_LANG", "uk")
     ok, reason = local_llm.availability(force=True)
     assert reason.startswith("Ollama недоступний на")
+
+
+# ============================================================
+# Idle release (gpu-idle-release-1217 S2)
+# ============================================================
+
+def test_copilot_model_keep_alive_defaults_to_two_minutes(monkeypatch):
+    """The Ollama copilot model leaves VRAM 2 min after its last call, like Recall's own models."""
+    from app.core import settings
+    monkeypatch.delenv("LOCAL_LLM_KEEPALIVE", raising=False)
+    assert settings.env("LOCAL_LLM_KEEPALIVE") == "2m"
+    assert local_llm.default_keep_alive() == "2m"

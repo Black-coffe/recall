@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence
 
+from app.services import gpu_idle
+
 from app.utils.proc import NO_WINDOW
 
 
@@ -246,7 +248,19 @@ class DiarizationService:
             with cls._instance_lock:
                 if cls._instance is None:
                     cls._instance = cls()
+                    # Only the shared instance sweeps: a test's own instance stays off the registry.
+                    gpu_idle.register('diarization', cls._instance.unload_if_idle,
+                                      loaded=cls._instance._slot.loaded_names)
         return cls._instance
+
+    def unload_if_idle(self, max_idle_s: float) -> bool:
+        """Unload the pyannote pipeline after ``max_idle_s`` without use (gpu_idle sweep)."""
+        return self._slot.unload_if_idle(max_idle_s)
+
+    @property
+    def _pipeline(self):
+        """The loaded pipeline or None (it lives in ``_slot``)."""
+        return self._slot.model
 
     def __init__(
         self,
@@ -257,8 +271,9 @@ class DiarizationService:
         self.hf_token = hf_token or os.environ.get('HF_TOKEN')
         self.model_id = model_id
         self._device = device
-        self._pipeline = None
-        self._pipeline_lock = threading.Lock()
+        # pyannote lives in a gpu_idle slot: loaded by the first pass, unloaded after the idle
+        # grace (never mid-pass, never during a recording), loaded again by the next pass.
+        self._slot = gpu_idle.ModelSlot('diarization', self._load_pipeline, register_sweep=False)
         self._import_error: Optional[str] = None
 
         # Pre-flight check (does not load the model)
@@ -288,32 +303,29 @@ class DiarizationService:
         except ImportError:
             return 'cpu'
 
-    def _ensure_pipeline(self):
-        """Lazy-load the pipeline with a thread-safe guard."""
-        if self._pipeline is not None:
-            return self._pipeline
-        with self._pipeline_lock:
-            if self._pipeline is not None:
-                return self._pipeline
-            if not self.is_available():
-                raise RuntimeError(
-                    f'Diarization unavailable: {self.unavailability_reason()}'
-                )
-            from pyannote.audio import Pipeline
-            import torch
-
-            logger.info('Loading pyannote pipeline %s (~1.5GB on first run)…',
-                        self.model_id)
-            t0 = time.time()
-            pipeline = Pipeline.from_pretrained(
-                self.model_id,
-                use_auth_token=self.hf_token,
+    def _load_pipeline(self):
+        if not self.is_available():
+            raise RuntimeError(
+                f'Diarization unavailable: {self.unavailability_reason()}'
             )
-            device = self._resolve_device()
-            pipeline.to(torch.device(device))
-            logger.info('Pipeline ready (device=%s, %.1fs)', device, time.time() - t0)
-            self._pipeline = pipeline
-            return self._pipeline
+        from pyannote.audio import Pipeline
+        import torch
+
+        logger.info('Loading pyannote pipeline %s (~1.5GB on first run)…',
+                    self.model_id)
+        t0 = time.time()
+        pipeline = Pipeline.from_pretrained(
+            self.model_id,
+            use_auth_token=self.hf_token,
+        )
+        device = self._resolve_device()
+        pipeline.to(torch.device(device))
+        logger.info('Pipeline ready (device=%s, %.1fs)', device, time.time() - t0)
+        return pipeline
+
+    def _ensure_pipeline(self):
+        """The loaded pipeline (loads it when absent). A pass holds it through ``_slot.use()``."""
+        return self._slot.get()
 
     # ---------------------------------------------------------------- public
 
@@ -344,45 +356,46 @@ class DiarizationService:
         if not audio_path.is_file():
             raise FileNotFoundError(f'Audio file not found: {audio_path}')
 
-        pipeline = self._ensure_pipeline()
-        kwargs: dict = {}
-        if num_speakers is not None:
-            kwargs['num_speakers'] = num_speakers
-        else:
-            if min_speakers is not None:
-                kwargs['min_speakers'] = min_speakers
-            if max_speakers is not None:
-                kwargs['max_speakers'] = max_speakers
-        if return_embeddings:
-            kwargs['return_embeddings'] = True
-
-        load_path, tmp_to_cleanup = _ensure_pyannote_compatible(audio_path)
-        t0 = time.time()
-        try:
-            if progress_callback:
-                from pyannote.audio.pipelines.utils.hook import ProgressHook
-
-                class _CbHook(ProgressHook):
-                    def __call__(self, step_name, step_artifact, file=None,
-                                 total=None, completed=None):
-                        super().__call__(step_name, step_artifact, file=file,
-                                         total=total, completed=completed)
-                        if total and completed is not None:
-                            try:
-                                progress_callback(min(1.0, completed / total))
-                            except Exception:
-                                pass
-
-                with _CbHook() as hook:
-                    output = pipeline(str(load_path), hook=hook, **kwargs)
+        # Held from load to the end of inference: the idle sweep never unloads it mid-pass.
+        with self._slot.use() as pipeline:
+            kwargs: dict = {}
+            if num_speakers is not None:
+                kwargs['num_speakers'] = num_speakers
             else:
-                output = pipeline(str(load_path), **kwargs)
-        finally:
-            if tmp_to_cleanup is not None:
-                try:
-                    tmp_to_cleanup.unlink()
-                except OSError:
-                    pass
+                if min_speakers is not None:
+                    kwargs['min_speakers'] = min_speakers
+                if max_speakers is not None:
+                    kwargs['max_speakers'] = max_speakers
+            if return_embeddings:
+                kwargs['return_embeddings'] = True
+
+            load_path, tmp_to_cleanup = _ensure_pyannote_compatible(audio_path)
+            t0 = time.time()
+            try:
+                if progress_callback:
+                    from pyannote.audio.pipelines.utils.hook import ProgressHook
+
+                    class _CbHook(ProgressHook):
+                        def __call__(self, step_name, step_artifact, file=None,
+                                     total=None, completed=None):
+                            super().__call__(step_name, step_artifact, file=file,
+                                             total=total, completed=completed)
+                            if total and completed is not None:
+                                try:
+                                    progress_callback(min(1.0, completed / total))
+                                except Exception:
+                                    pass
+
+                    with _CbHook() as hook:
+                        output = pipeline(str(load_path), hook=hook, **kwargs)
+                else:
+                    output = pipeline(str(load_path), **kwargs)
+            finally:
+                if tmp_to_cleanup is not None:
+                    try:
+                        tmp_to_cleanup.unlink()
+                    except OSError:
+                        pass
 
         # pipeline(..., return_embeddings=True) → tuple (Annotation, ndarray)
         # otherwise - a regular Annotation

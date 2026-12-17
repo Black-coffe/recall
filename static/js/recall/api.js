@@ -106,16 +106,27 @@
 
     // send(url, method, body, options) — options forwards straight to getJSON
     // (signal/timeoutMs/retries). Existing 3-arg callers are unaffected.
+    // lastWriteAt: when this tab last sent a write (stamped at start and end). The shell's data
+    // watch uses it to tell the owner's own edit on a record page from someone else's.
+    A.lastWriteAt = 0;
+    function markWrite() { A.lastWriteAt = Date.now(); }
     async function send(url, method, body, options) {
         const opts = Object.assign({
             method,
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
             body: body != null ? JSON.stringify(body) : undefined,
         }, options || {});
-        return getJSON(url, opts);
+        markWrite();
+        try { return await getJSON(url, opts); }
+        finally { markWrite(); }
     }
     // multipart/form-data POST (file upload, /api/transcribe) — same error contract.
     async function postForm(url, formData) {
+        markWrite();
+        try { return await postFormOnce(url, formData); }
+        finally { markWrite(); }
+    }
+    async function postFormOnce(url, formData) {
         const res = await fetch(url, { method: 'POST', body: formData, headers: Object.assign({ 'Accept': 'application/json' }, UH()) });
         if (!res.ok) {
             let msg = 'HTTP ' + res.status;

@@ -121,12 +121,18 @@ REGISTRY: tuple[Setting, ...] = (
     Setting("WHISPER_BATCH_SIZE", "8", "int", "Transcription",
             "batch_size for BatchedInferencePipeline on long files (faster backend).",
             "Affects faster-whisper only.", scope="config"),
-    Setting("WHISPER_MODEL_CACHE_SIZE", "3", "int", "Transcription",
-            "LRU cache of several simultaneously loaded whisper models (e.g. 'small' live + 'medium' full).",
-            "Prevents evict/reload of the model on CUDA between live and full transcription."),
-    Setting("RECALL_PRELOAD_WHISPER", "1", "bool", "Transcription",
+    Setting("WHISPER_MODEL_CACHE_SIZE", "2", "int", "Transcription",
+            "LRU cache of simultaneously loaded whisper models (large-v3-turbo live + large-v3 full).",
+            "Prevents evict/reload of the model on CUDA between live and full transcription; "
+            "idle models leave through RECALL_GPU_IDLE_UNLOAD_MIN."),
+    Setting("RECALL_GPU_IDLE_UNLOAD_MIN", "2", "int", "Transcription",
+            "Minutes without use after which whisper, pyannote, e5 and the reranker leave the GPU.",
+            "0 → models stay loaded until restart. Nothing unloads during a recording. The next use "
+            "loads the model again (e5 ~5-10 s, large-v3 longer)."),
+    Setting("RECALL_PRELOAD_WHISPER", "0", "bool", "Transcription",
             "Warm up the whisper model in the background right after the application starts.",
-            "0 → no warm-up, the first transcription request is cold."),
+            "0 → no warm-up: the first transcription loads the model and shows it (default; "
+            "a preloaded model held VRAM before anything asked for it)."),
     Setting("RECALL_PRELOAD_WHISPER_MODEL", "large-v3", "str", "Transcription",
             "Which model to warm up.", "Mirrors the default transcription model (large-v3, whisper-best-default)."),
     Setting("RECALL_VOCAB_MODE", "hotwords", "str", "Transcription",
@@ -695,9 +701,10 @@ REGISTRY: tuple[Setting, ...] = (
             "Local dispatcher model of the copilot.",
             "Default model for all local_llm calls (copilot, TG threads, chat dossier) if "
             "the call did not override it with its own.", scope="config"),
-    Setting("LOCAL_LLM_KEEPALIVE", "30m", "str", "Copilot",
+    Setting("LOCAL_LLM_KEEPALIVE", "2m", "str", "Copilot",
             "Ollama keep_alive for the copilot model.",
-            "The keep_alive value in the request to Ollama — how long to keep the model in GPU memory without unloading.",
+            "The keep_alive value in the request to Ollama — how long to keep the model in GPU memory without unloading. "
+            "2 min like RECALL_GPU_IDLE_UNLOAD_MIN: during a call the copilot asks every few seconds, so it stays loaded.",
             scope="config"),
     Setting("LOCAL_LLM_NUM_CTX", "8192", "int", "Copilot",
             "Context size of the local copilot model.",
@@ -714,7 +721,7 @@ REGISTRY: tuple[Setting, ...] = (
             "gave almost identical descriptions. During recording the model is not called at all (copilot)."),
     Setting("LOCAL_TITLE_KEEPALIVE", "0", "str", "Record titles",
             "Ollama keep_alive for the title model. 0 = unload right after the reply.",
-            "Otherwise 12B holds VRAM for another 30 min (LOCAL_LLM_KEEPALIVE), and a call during that time leaves the copilot "
+            "Otherwise 12B holds VRAM for another LOCAL_LLM_KEEPALIVE (2 min by default), and a call during that time leaves the copilot "
             "and transcription without room. Cost: every suggestion from a cold start (~45 s instead of ~15)."),
     Setting("LOCAL_TITLE_TIMEOUT", "180", "float", "Record titles",
             "Timeout of one title and description suggestion (sec).",

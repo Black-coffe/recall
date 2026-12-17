@@ -1,8 +1,8 @@
 /* Recall — "Додати у архів · Файл". Native upload page.
 
    Drag-drop (or pick) an audio/video file → choose transcription options →
-   POST /api/transcribe (source_type=file) with real upload progress (XHR) →
-   blocking transcribe → navigate to the native /transcript page. Video files
+   POST /api/transcribe (source_type=file, background=1) with real upload progress (XHR) →
+   poll the transcription job's stage → navigate to the native /transcript page. Video files
    have their audio extracted server-side. Result lands in History.
 
    Like the YouTube view, this deliberately avoids EventSource live-segments —
@@ -79,8 +79,10 @@
         // a second one start until it finishes.
         if (bgJob) {
             drop.hidden = true;
-            body.innerHTML = bgNoticeHTML(bgJob.label);
+            // The poll loop of that job keeps filling the stage block by its element ids.
+            body.innerHTML = bgNoticeHTML(bgJob.label) + runHTML(bgJob.label, bgJob.size || 0);
             wireBgNotice(body);
+            if (bgJob.last) showJob(bgJob.last);
             return;
         }
 
@@ -175,17 +177,84 @@
             .forEach(e => { e.disabled = disabled; });
     }
 
-    // ---- transcribe (XHR upload progress, fire-and-forget after upload) ---
-    //   T5.6: the XHR request stays a single one (we do not touch api.js) — the real byte
-    //   progress during upload is honest and left as is. But before, the WHOLE
-    //   call, including transcription, was awaited (`await`), so the only signal
-    //   was a static indeterminate spinner with no hint that one can
-    //   safely close the tab. As soon as the bytes reach the server
-    //   (onUploadDone) — further processing runs synchronously in the request thread
-    //   regardless of the client connection, so a drop after this moment
-    //   does NOT lose the work. So from onUploadDone we immediately show the status badge
-    //   «можна закрити вкладку», and .then()/.catch() finish the UI only if the
-    //   view is still active.
+    // ---- transcribe: XHR upload, then poll the job -------------------------
+    //   The upload goes with background=1: the server answers 202 {job_id} as soon as the file
+    //   is saved and transcribes in a job. The page then polls GET /api/jobs/<id> and shows the
+    //   real stage — loading the model (models leave the GPU after a short idle, so the first
+    //   file after a pause loads it again), waiting for the GPU (whisper runs one pass at a time,
+    //   so a file can wait behind a long one), transcribing with %, diarizing, saving. The work does not depend on
+    //   this tab: closing it loses nothing, the record lands in History. (Before, the page held
+    //   one request open for the whole transcription and showed «Uploading… 100%» throughout;
+    //   in Firefox the upload-done event only came with the response.)
+    const POLL_MS = 2000;
+    const LOW_VRAM_GB = 2;
+
+    function runHTML(label, size) {
+        return `<div class="rc-run">
+            <div class="rc-run__head"><span class="rc-run__stage" id="rcUpStage">${R.t('capture.up.uploading')}</span><span class="rc-run__pct rc-mono" id="rcUpPct">0%</span></div>
+            <div class="rc-progress"><div class="rc-progress__fill" id="rcUpFill"></div></div>
+            <div class="rc-run__hint rc-mono" id="rcUpHint">${U.esc(label)} · ${U.fmtBytes(size)}</div>
+            <div class="rc-run__hint" id="rcUpNote"></div>
+        </div>`;
+    }
+
+    // Stage text + hint for a job snapshot (pure — no DOM).
+    function describeJob(job) {
+        const m = (job && job.meta) || {};
+        const pct = typeof m.progress === 'number' ? m.progress : null;
+        let stage, hint = '';
+        switch (m.stage) {
+            case 'loading_model':
+                stage = R.t('capture.up.stage.loadingModel');
+                hint = m.loading_model ? R.t('capture.up.hint.loadingModel', { name: m.loading_model }) : '';
+                break;
+            case 'waiting_gpu':
+                stage = R.t('capture.up.stage.waitingGpu');
+                hint = m.busy_with ? R.t('capture.up.hint.gpuBusyWith', { name: m.busy_with }) : R.t('capture.up.hint.gpuBusy');
+                break;
+            case 'diarizing': stage = R.t('capture.up.stage.diarizing'); break;
+            case 'saving': stage = R.t('capture.up.stage.saving'); break;
+            case 'transcribing': stage = R.t('capture.up.stage.transcribing'); break;
+            default: stage = R.t('capture.up.stage.queued');
+        }
+        if (typeof m.vram_free_gb === 'number' && m.vram_free_gb < LOW_VRAM_GB
+                && (m.stage === 'transcribing' || m.stage === 'waiting_gpu')) {
+            const low = R.t('capture.up.hint.lowVram', { gb: m.vram_free_gb.toFixed(1) });
+            hint = hint ? hint + ' ' + low : low;
+        }
+        const waiting = m.stage === 'waiting_gpu' || m.stage === 'loading_model' || !m.stage || m.stage === 'queued';
+        return { stage, hint, pct, waiting };
+    }
+
+    function showJob(job) {
+        if (bgJob) bgJob.last = job;
+        const d = describeJob(job);
+        setStage(d.stage);
+        setProgress(d.pct, d.waiting);
+        const n = document.getElementById('rcUpNote');
+        if (n) n.textContent = [d.hint, R.t('capture.up.canClose')].filter(Boolean).join(' ');
+    }
+
+    async function pollJob(jobId) {
+        // Keeps polling after the view is left: the toast still reports the end.
+        for (;;) {
+            let job = null;
+            try { job = await R.api.jobStatus(jobId); }
+            catch (e) {
+                if (e && e.status === 404) throw new Error(R.t('capture.up.jobLost'));
+                // A restart or a dropped connection: try again on the next tick.
+            }
+            if (job) {
+                if (job.state === 'completed') return job.result || {};
+                if (job.state === 'failed' || job.state === 'crashed' || job.state === 'cancelled') {
+                    throw new Error(job.error || R.t('capture.common.errorWord'));
+                }
+                showJob(job);
+            }
+            await new Promise(r => setTimeout(r, POLL_MS));
+        }
+    }
+
     function start(ctx) {
         if (!st || !st.file || st.busy || bgJob) return;
         const o = {
@@ -201,14 +270,11 @@
 
         const label = st.file.name;
         const run = ctx.mount.querySelector('#rcUpRun');
-        if (run) run.innerHTML = `<div class="rc-run">
-            <div class="rc-run__head"><span class="rc-run__stage" id="rcUpStage">${R.t('capture.up.uploading')}</span><span class="rc-run__pct rc-mono" id="rcUpPct">0%</span></div>
-            <div class="rc-progress"><div class="rc-progress__fill" id="rcUpFill"></div></div>
-            <div class="rc-run__hint rc-mono" id="rcUpHint">${U.esc(st.file.name)} · ${U.fmtBytes(st.file.size)}</div>
-        </div>`;
+        if (run) run.innerHTML = runHTML(label, st.file.size);
 
         const fd = new FormData();
         fd.append('source_type', 'file');
+        fd.append('background', '1');
         fd.append('audio', st.file);
         fd.append('model', o.model);
         fd.append('language', o.language);
@@ -217,17 +283,17 @@
         if (o.title) fd.append('title', o.title);
         if (o.description) fd.append('description', o.description);
 
-        bgJob = { label };
-        R.api.transcribeUpload(
-            fd,
-            (pct) => setProgress(pct, false),
-            () => {
-                // bytes arrived — from here it is safe even without this tab
-                const run2 = ctx.mount.querySelector('#rcUpRun');
-                if (run2) { run2.innerHTML = bgNoticeHTML(label); wireBgNotice(run2); }
-                UI.toast(R.t('capture.up.uploaded', { label }), 'info');
-            }
-        ).then((result) => {
+        bgJob = { label, size: st.file.size };
+        R.api.transcribeUpload(fd, (pct) => {
+            setProgress(pct, false);
+            if (pct >= 100) setStage(R.t('capture.up.saving'));
+        }).then((resp) => {
+            if (!resp || !resp.job_id) return resp || {};      // an older server answered in sync
+            bgJob.jobId = resp.job_id;
+            UI.toast(R.t('capture.up.uploaded', { label }), 'info');
+            showJob({ meta: { stage: 'queued' } });
+            return pollJob(resp.job_id);
+        }).then((result) => {
             bgJob = null;
             UI.toast(R.t('capture.common.done', { label }), 'success');
             if (!ctx.isCurrent()) return;     // saved server-side regardless
@@ -267,5 +333,5 @@
         }
     }
 
-    R.views.upload = { render, destroy() { st = null; } };
+    R.views.upload = { render, destroy() { st = null; }, _describeJob: describeJob };
 })();

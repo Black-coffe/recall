@@ -1427,6 +1427,8 @@
 
     R.views.transcript = {
         render,
+        // The shell's data watch asks this for the record whose own changes earn a refresh toast.
+        watchRecord() { return data && Number.isInteger(data.id) ? data.id : null; },
         destroy() {
             const a = document.getElementById('rcAudio');
             if (a) { try { if (_onTime) a.removeEventListener('timeupdate', _onTime); a.pause(); a.src = ''; } catch (_) {} }

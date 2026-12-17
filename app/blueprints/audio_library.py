@@ -229,9 +229,8 @@ def get_audio_downloads():
         sort_order = sort_order.lower() if sort_order.lower() in ('asc', 'desc') else 'desc'
 
         # Phase 10.8: separately fetch transcription_id (latest) for each audio.
-        # The link goes through file_path. A subquery in the SELECT is cheap because file_path
-        # does not have to be indexed - we will have tens of thousands of
-        # transcriptions at most, not millions.
+        # The link goes through file_path. These subqueries run for every audio row, so they
+        # rely on idx_transcriptions_file_path (migration v70): without it the page took 14-40 s.
         query = (
             f'SELECT a.*, '
             f'(SELECT t.id FROM transcriptions t WHERE t.file_path = a.file_path AND t.deleted_at IS NULL '

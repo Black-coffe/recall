@@ -51,9 +51,18 @@ _GEN_LOCK = threading.Lock()
 # --- Config (mirror of config.py; the source of truth at runtime is env, .env is already loaded) ---
 LOCAL_LLM_URL = os.environ.get("LOCAL_LLM_URL", "http://localhost:11434").rstrip("/")
 LOCAL_LLM_MODEL = os.environ.get("LOCAL_LLM_MODEL", "qwen2.5:14b-instruct-q5_K_M")
-LOCAL_LLM_KEEPALIVE = os.environ.get("LOCAL_LLM_KEEPALIVE", "30m")
 LOCAL_LLM_NUM_CTX = int(os.environ.get("LOCAL_LLM_NUM_CTX", "8192"))
 LOCAL_LLM_TIMEOUT = float(os.environ.get("LOCAL_LLM_TIMEOUT", "60"))
+
+
+def default_keep_alive() -> str:
+    """Ollama keep_alive for a call that names none: ``LOCAL_LLM_KEEPALIVE`` (default 2m).
+
+    Read per call, not at import: the copilot model leaves VRAM 2 min after its last call,
+    like Recall's own models (gpu_idle), and a running call keeps it warm by asking every
+    few seconds."""
+    from app.core import settings
+    return settings.env("LOCAL_LLM_KEEPALIVE")
 
 
 class LocalLLMError(RuntimeError):
@@ -232,7 +241,7 @@ def generate(
         "model": resolve_model(model),
         "prompt": prompt,
         "stream": False,
-        "keep_alive": keep_alive or LOCAL_LLM_KEEPALIVE,
+        "keep_alive": keep_alive or default_keep_alive(),
         "options": {
             "temperature": temperature,
             "num_predict": max_tokens,
@@ -312,7 +321,7 @@ def warmup(timeout: float = 180.0) -> bool:
         # We log WHAT was warmed up, not what was asked for: with family substitution another tag
         # sits in VRAM, and a line "14b warmed up" would be untrue.
         logger.info("[local_llm] model %s warmed up (keep_alive=%s)",
-                    resolve_model(), LOCAL_LLM_KEEPALIVE)
+                    resolve_model(), default_keep_alive())
         return True
     except LocalLLMError as e:
         logger.warning("[local_llm] warmup failure: %s", e)

@@ -362,9 +362,13 @@
     // GET /api/data-version returns a counter that SQLite triggers bump on every archive write,
     // whatever process made it (app.py, the Telegram listener, the MCP server). On a change the
     // shared caches (categories, tags, sidebar counts) are refetched; a list screen redraws
-    // itself through its view's refresh() once the owner is not typing or inside a dialog;
-    // any other screen gets a "data changed - refresh" toast instead of a redraw under the
-    // owner's hands. Polling happens only while the tab is visible, and on focus.
+    // itself through its view's refresh() once the owner is not typing or inside a dialog.
+    // A record screen (its view exposes watchRecord()) gets a "data changed - refresh" toast
+    // instead of a redraw under the owner's hands, and only when that record itself changed
+    // (fingerprint from /api/data-version?record=<id>) by someone other than this tab: the
+    // archive counter moves on every Telegram message, which made the toast reappear every few
+    // seconds. Other screens just get the refreshed caches. Polling happens only while the tab
+    // is visible, and on focus.
     // ============================================================
     const DATA_POLL_MS = 5000;
     const DATA_LIST_ROUTES = new Set(['home', 'library', 'audio', 'tasks', 'telegram']);
@@ -372,6 +376,7 @@
     let dataPending = false;
     let dataPolling = false;
     let dataToast = null;      // { el, path } of the shown "data changed" toast
+    let recordBase = null;     // { id, fp, at } fingerprint of the open record as the page knows it
 
     function startDataWatch() {
         document.addEventListener('visibilitychange', () => { if (!document.hidden) pollDataVersion(); });
@@ -385,11 +390,15 @@
         dataPolling = true;
         try {
             dropStaleDataToast();
+            const rid = watchedRecordId();
+            const needBase = rid !== null && (!recordBase || recordBase.id !== rid);
+            if (rid === null) recordBase = null;
             let d = null;
-            try { d = await R.api.get('/api/data-version', { retries: 0 }); }
+            try { d = await R.api.get('/api/data-version' + (needBase ? '?record=' + rid : ''), { retries: 0 }); }
             catch (err) { console.debug('[shell] data version poll failed:', err && err.message); return; }
             const v = d && typeof d.version === 'number' ? d.version : null;
             if (v === null) return;
+            if (needBase) recordBase = { id: rid, fp: d.record, at: Date.now() };
             if (dataVersion === null) { dataVersion = v; return; }   // first read = the page's baseline
             if (v !== dataVersion) {
                 dataVersion = v;
@@ -424,7 +433,30 @@
             return;
         }
         dataPending = false;
-        showDataToast();
+        await checkWatchedRecord();
+    }
+
+    // The record id the open screen shows, if its view watches one (transcript page).
+    function watchedRecordId() {
+        const route = currentRoute();
+        const view = route && R.views[route.view];
+        if (!view || typeof view.watchRecord !== 'function') return null;
+        const id = view.watchRecord();
+        return Number.isInteger(id) ? id : null;
+    }
+
+    async function checkWatchedRecord() {
+        const rid = watchedRecordId();
+        if (rid === null || !recordBase || recordBase.id !== rid) return;
+        let d = null;
+        try { d = await R.api.get('/api/data-version?record=' + rid, { retries: 0 }); }
+        catch (err) { console.debug('[shell] record fingerprint poll failed:', err && err.message); dataPending = true; return; }
+        if (!d || d.record === recordBase.fp || watchedRecordId() !== rid) return;
+        // A write from this tab since the baseline means the change is most likely the owner's own
+        // edit on this page: take it as the new baseline without a toast.
+        const ownWrite = (R.api.lastWriteAt || 0) >= recordBase.at;
+        recordBase = { id: rid, fp: d.record, at: Date.now() };
+        if (!ownWrite) showDataToast();
     }
 
     // The toast belongs to the screen it was shown on: a route change renders fresh data anyway.

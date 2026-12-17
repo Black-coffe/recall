@@ -130,6 +130,12 @@ MESSAGES: dict = {
         "uk": "Процесс завершен успешно!",
         "en": "Process completed successfully!",
     },
+    "svc_media.tx.err.gpu_stale": {
+        "uk": "Відеокарта перестала відповідати: схоже, оновився драйвер, поки Recall працював. "
+              "Перезапустіть Recall і спробуйте ще раз.",
+        "en": "The graphics card stopped responding: the driver was probably updated while Recall "
+              "was running. Restart Recall and try again.",
+    },
     # --- transcript export files (txt/md/docx/pdf, single and bulk) ---
     "svc_media.export.source": {"uk": "Джерело", "en": "Source"},
     "svc_media.export.date": {"uk": "Дата", "en": "Date"},

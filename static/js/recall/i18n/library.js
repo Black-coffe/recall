@@ -3,6 +3,9 @@ Recall.i18n.add('library', {
     uk: {
         // ---- Бібліотека ----
         "library.lib.src.all": "Усі",
+        "library.lib.pending.title": "Збережені дзвінки, ще без транскрипта",
+        "library.lib.pending.hint": "Запис стане рядком бібліотеки, щойно транскрипт буде готовий. Звук уже збережено в медіатеці.",
+        "library.lib.pending.untitled": "Запис без назви",
         "library.lib.src.recording": "Запис",
         "library.lib.src.document": "Документи",
         "library.lib.src.file": "Файли",
@@ -116,6 +119,8 @@ Recall.i18n.add('library', {
         "library.aud.empty.add": "Завантажте аудіо з YouTube або зробіть запис — і воно зʼявиться тут.",
         "library.aud.stage.diarizing": "Розпізнаю голоси…",
         "library.aud.stage.transcribing": "Транскрибується…",
+        "library.aud.stage.loadingModel": "Завантажую модель…",
+        "library.aud.stage.waitingGpu": "Чекаю на GPU…",
         "library.aud.statusTitle": "Транскрипція триває у фоні",
         "library.aud.video": "Відео",
         "library.aud.noTranscriptBadge": "без транскрипта",
@@ -215,6 +220,9 @@ Recall.i18n.add('library', {
     en: {
         // ---- Library ----
         "library.lib.src.all": "All",
+        "library.lib.pending.title": "Saved calls, no transcript yet",
+        "library.lib.pending.hint": "A call becomes a Library record as soon as its transcript is ready. The audio is already saved in the Media library.",
+        "library.lib.pending.untitled": "Untitled recording",
         "library.lib.src.recording": "Recording",
         "library.lib.src.document": "Documents",
         "library.lib.src.file": "Files",
@@ -328,6 +336,8 @@ Recall.i18n.add('library', {
         "library.aud.empty.add": "Download audio from YouTube or make a recording — and it will appear here.",
         "library.aud.stage.diarizing": "Identifying voices…",
         "library.aud.stage.transcribing": "Transcribing…",
+        "library.aud.stage.loadingModel": "Loading the model…",
+        "library.aud.stage.waitingGpu": "Waiting for the GPU…",
         "library.aud.statusTitle": "Transcription is running in the background",
         "library.aud.video": "Video",
         "library.aud.noTranscriptBadge": "no transcript",

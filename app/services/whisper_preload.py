@@ -17,8 +17,9 @@ the model is not downloaded or the warm-up failed with an exception — just a W
 the app stays usable (`/api/transcribe` will load
 the model the old lazy way).
 
-Gated by `RECALL_PRELOAD_WHISPER` (default '1' — enabled); '0'/'false'/
-'no' — disable.
+Gated by `RECALL_PRELOAD_WHISPER`, off by default since 2026-12-17: a preloaded large-v3 held
+VRAM before anything asked for it, and idle models leave the GPU anyway (`gpu_idle`); a
+transcription that has to load its model reports it (status ``loading``). '1' — enable.
 """
 from __future__ import annotations
 

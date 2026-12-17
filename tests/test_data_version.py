@@ -172,3 +172,60 @@ def test_migration_is_idempotent(db_path):
         conn.close()
     assert rows == 1
     assert {f'datagen_{t}_{op}' for t in WRITES for op in ('ai', 'au', 'ad')} <= triggers
+
+
+# --- record fingerprint: the transcript page asks to refresh only for its own record ---
+
+def _fingerprint(client, record_id):
+    resp = client.get(f'/api/data-version?record={record_id}')
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert 'record' in body
+    return body['record']
+
+
+def _write(db_path, statement):
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(statement)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_plain_poll_carries_no_record_key(client):
+    assert 'record' not in client.get('/api/data-version').get_json()
+
+
+def test_unknown_record_fingerprint_is_null(client):
+    assert _fingerprint(client, 999) is None
+
+
+def test_write_to_another_record_keeps_fingerprint(client, db_path):
+    before = _fingerprint(client, 1)
+    version = _version(client)
+    _write(db_path, "INSERT INTO transcriptions (id, source_type, source_name, tg_chat_id) "
+                    "VALUES (7, 'telegram', 'msg', -100)")
+    assert _version(client) > version
+    assert _fingerprint(client, 1) == before
+
+
+@pytest.mark.parametrize('statement', [
+    "UPDATE transcriptions SET title = 'renamed' WHERE id = 1",
+    "INSERT INTO action_items (transcription_id, task) VALUES (1, 'do it')",
+    "INSERT INTO comments (target_type, target_id, body) VALUES ('transcription', 1, 'x')",
+    "INSERT INTO segment_bookmarks (transcription_id, segment_index, segment_start) VALUES (1, 0, 0.0)",
+    "INSERT INTO record_tags (transcription_id, tag_id) VALUES (1, 1)",
+    "INSERT INTO meeting_entities (transcription_id, entity_id) VALUES (1, 1)",
+    "INSERT INTO transcription_speaker_map (transcription_id, raw_label) VALUES (1, 'SPEAKER_00')",
+], ids=['own-row', 'task', 'comment', 'bookmark', 'tag', 'entity', 'speaker-map'])
+def test_write_to_the_record_moves_fingerprint(client, db_path, statement):
+    before = _fingerprint(client, 1)
+    _write(db_path, statement)
+    assert _fingerprint(client, 1) != before
+
+
+def test_comment_on_another_target_keeps_fingerprint(client, db_path):
+    before = _fingerprint(client, 1)
+    _write(db_path, "INSERT INTO comments (target_type, target_id, body) VALUES ('entity', 1, 'x')")
+    assert _fingerprint(client, 1) == before

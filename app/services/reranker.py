@@ -26,7 +26,7 @@ degrades", as for embeddings/copilot).
 
 GPU: there is NO process-wide GPU semaphore in the project yet (the open
 finding REMEDIATION_PLAN §12 "GPU semaphore", tied to T2.5, is not
-implemented). CrossEncoder is loaded as a lazy singleton (like `embeddings._model`)
+implemented). CrossEncoder lives in a gpu_idle.ModelSlot (like e5 in `embeddings`)
 and lives next to e5/whisper/pyannote on the same GPU without explicit VRAM arbitration;
 this is the same (not yet solved at project level) compromise that already exists for
 e5 embeddings. Rerank is enabled ONLY for the RAG chat (low frequency relative to
@@ -37,9 +37,10 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 from typing import Optional
+
+from app.services import gpu_idle
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +57,6 @@ RERANK_MODEL = os.environ.get("RECALL_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
 # EMBED_MAX_SEQ and keeps scores unchanged for ~a share of the chunks. <= 0 = no cap.
 RERANK_MAX_LENGTH = int(os.environ.get("RERANK_MAX_LENGTH", "1024"))
 
-_model = None
-_model_lock = threading.Lock()
 _unavailable_reason: Optional[str] = None
 _warned_unavailable = False
 
@@ -80,27 +79,35 @@ def unavailability_reason() -> str:
     return _unavailable_reason or "sentence-transformers/torch unavailable"
 
 
+def _load_model():
+    import torch
+    from sentence_transformers import CrossEncoder
+    device = os.environ.get("RERANK_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
+    logger.info("[reranker] Loading %s on %s …", RERANK_MODEL, device)
+    t0 = time.time()
+    # use_safetensors=True is the same protection as embeddings.EMBED_MODEL: bge-reranker-v2-m3
+    # has ONLY model.safetensors (checked: there is no pytorch_model.bin), so this is declarative,
+    # but explicitly insures against transformers>=4.56, which blocks torch.load(.bin) on torch<2.6
+    # (CVE-2025-32434), if someone ever switches RECALL_RERANK_MODEL to a .bin-only repo.
+    max_length = RERANK_MAX_LENGTH if RERANK_MAX_LENGTH > 0 else None
+    model = CrossEncoder(RERANK_MODEL, device=device, max_length=max_length,
+                         automodel_args={"use_safetensors": True})
+    logger.info("[reranker] Model ready in %.1fs", time.time() - t0)
+    return model
+
+
+# Loaded on the first rerank, unloaded after the idle grace by the gpu_idle sweep.
+_slot = gpu_idle.ModelSlot("reranker", _load_model)
+
+
 def _get_model():
-    global _model
-    if _model is not None:
-        return _model
-    with _model_lock:
-        if _model is not None:
-            return _model
-        import torch
-        from sentence_transformers import CrossEncoder
-        device = os.environ.get("RERANK_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
-        logger.info("[reranker] Loading %s on %s …", RERANK_MODEL, device)
-        t0 = time.time()
-        # use_safetensors=True is the same protection as embeddings.EMBED_MODEL: bge-reranker-v2-m3
-        # has ONLY model.safetensors (checked: there is no pytorch_model.bin), so this is declarative,
-        # but explicitly insures against transformers>=4.56, which blocks torch.load(.bin) on torch<2.6
-        # (CVE-2025-32434), if someone ever switches RECALL_RERANK_MODEL to a .bin-only repo.
-        max_length = RERANK_MAX_LENGTH if RERANK_MAX_LENGTH > 0 else None
-        _model = CrossEncoder(RERANK_MODEL, device=device, max_length=max_length,
-                              automodel_args={"use_safetensors": True})
-        logger.info("[reranker] Model ready in %.1fs", time.time() - t0)
-        return _model
+    """The loaded cross-encoder (loads it when absent). Rerank through ``_slot.use()``."""
+    return _slot.get()
+
+
+def unload_if_idle(max_idle_s: float) -> bool:
+    """Unload the cross-encoder after ``max_idle_s`` without use (gpu_idle sweep)."""
+    return _slot.unload_if_idle(max_idle_s)
 
 
 def rerank(query: str, candidates: list[dict], text_key: str = "text") -> list[dict]:
@@ -126,10 +133,10 @@ def rerank(query: str, candidates: list[dict], text_key: str = "text") -> list[d
             _warned_unavailable = True
         return candidates
     try:
-        model = _get_model()
         pairs = [[query, c.get(text_key) or ""] for c in candidates]
         t0 = time.time()
-        scores = model.predict(pairs)
+        with _slot.use() as model:
+            scores = model.predict(pairs)
         elapsed = time.time() - t0
         logger.info(
             "[reranker] rerank: %d candidates in %.3fs (%.1fms/candidate)",

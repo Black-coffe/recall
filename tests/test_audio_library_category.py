@@ -99,3 +99,33 @@ def test_transcript_category_wins_over_own(client):
     assert [d['title'] for d in _downloads(cl, category_id=trans)['downloads']] == ['Запис A']
     # and the own one (already overridden) does not
     assert _downloads(cl, category_id=own)['downloads'] == []
+
+
+@pytest.mark.parametrize('params', [{}, {'transcribed': '0'}, {'category_id': '1'}, {'since': '2026-01-01'}])
+def test_transcript_lookup_uses_the_file_path_index(client, monkeypatch, params):
+    """The page looks a transcript up for every audio row; a lookup that reads the whole
+    transcriptions table took 14-40 s on the real archive and the browser gave up at 15 s."""
+    from contextlib import contextmanager
+
+    from app.blueprints import audio_library
+
+    c, db_path = client
+    seen = []
+
+    @contextmanager
+    def traced():
+        with get_db_connection(db_path) as conn:
+            conn.set_trace_callback(seen.append)
+            yield conn
+            conn.set_trace_callback(None)
+
+    monkeypatch.setattr(audio_library, '_get_db', traced)
+    assert c.get('/api/audio/downloads', query_string=params).status_code == 200
+
+    lookups = [q for q in seen if 't.file_path = a.file_path' in q]
+    assert lookups
+    with get_db_connection(db_path) as conn:
+        for q in lookups:
+            plan = [r[3] for r in conn.execute('EXPLAIN QUERY PLAN ' + q)]
+            steps = [s for s in plan if s.startswith(('SCAN t', 'SEARCH t '))]
+            assert steps and all('idx_transcriptions_file_path' in s for s in steps), plan

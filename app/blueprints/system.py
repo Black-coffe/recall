@@ -11,6 +11,7 @@
 - /api/polish/availability
 - /api/metrics
 """
+import hashlib
 import logging
 import os
 import pathlib
@@ -295,19 +296,58 @@ def data_version():
     `data_generation.gen` is bumped by SQLite triggers on the archive tables, so writes from
     app.py, the Telegram listener and the MCP server all move it. The page polls this and
     refreshes its caches on a change. Read-only open: never creates the DB file.
+
+    `?record=<id>` adds `record`: a fingerprint of that one record and the rows hanging off it,
+    so an open transcript page asks to refresh only when its own record changed, not on every
+    Telegram message landing elsewhere in the archive. `null` when the record does not exist.
     """
     db_path = current_app.config.get('DATABASE')
+    record_id = request.args.get('record', type=int)
     try:
         uri = pathlib.Path(db_path).absolute().as_uri() + '?mode=ro'
         conn = sqlite3.connect(uri, uri=True, timeout=2)
         try:
             row = conn.execute('SELECT gen FROM data_generation WHERE id = 1').fetchone()
+            fingerprint = _record_fingerprint(conn, record_id) if record_id is not None else None
         finally:
             conn.close()
     except Exception as e:
         logger.warning(f"/api/data-version: read failed: {e}")
         return jsonify({"success": False, "error": tr("core.system.data_version_failed")}), 500
-    return jsonify({"version": int(row[0]) if row else 0})
+    body: dict = {"version": int(row[0]) if row else 0}
+    if record_id is not None:
+        body["record"] = fingerprint
+    return jsonify(body)
+
+
+# Rows that belong to one record and show on its page: (table, WHERE on the record id, ORDER BY).
+# `chunks` is left out on purpose: re-embedding rewrites it wholesale and moves
+# transcriptions.embedded_at / chunk_count anyway.
+_RECORD_CHILD_ROWS = (
+    ('record_tags', 'transcription_id = ?', 'tag_id'),
+    ('action_items', 'transcription_id = ?', 'id'),
+    ('meeting_entities', 'transcription_id = ?', 'entity_id'),
+    ('transcription_speaker_map', 'transcription_id = ?', 'raw_label'),
+    ('segment_bookmarks', 'transcription_id = ?', 'id'),
+    ('comments', "target_type = 'transcription' AND target_id = ?", 'id'),
+)
+
+
+def _record_fingerprint(conn, record_id: int):
+    """Hash of a record's row and its child rows; None when the record does not exist."""
+    head = conn.execute('SELECT * FROM transcriptions WHERE id = ?', (record_id,)).fetchone()
+    if head is None:
+        return None
+    digest = hashlib.blake2b(digest_size=12)
+    digest.update(repr(head).encode('utf-8', 'surrogatepass'))
+    have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for table, where, order in _RECORD_CHILD_ROWS:
+        if table not in have:
+            continue
+        digest.update(table.encode())
+        for r in conn.execute(f'SELECT * FROM {table} WHERE {where} ORDER BY {order}', (record_id,)):
+            digest.update(repr(r).encode('utf-8', 'surrogatepass'))
+    return digest.hexdigest()
 
 
 @system_bp.route('/api/system_stats', methods=['GET'])

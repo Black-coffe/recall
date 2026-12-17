@@ -111,6 +111,7 @@
             </div>
             <div id="rcLibHint"></div>
             <div class="rc-savedrow" id="rcLibSaved"></div>
+            <div id="rcLibPending" hidden></div>
             <div class="rc-selectbar" id="rcLibSelectBar" hidden></div>
             <div class="rc-list" id="rcLibList"></div>
             <div id="rcLibPager"></div>
@@ -302,6 +303,7 @@
         if (!listEl) return;
         const pagerEl = ctx.mount.querySelector('#rcLibPager');
         if (!quiet) {
+            loadPending(ctx);
             listEl.innerHTML = UI.skeletonList(7);
             pagerEl.innerHTML = '';
         }
@@ -319,6 +321,68 @@
             if (quiet) { console.warn('[library] refresh failed:', err && err.message); return; }
             listEl.innerHTML = UI.error(err && err.message);
         }
+    }
+
+    // Saved calls that are not records yet. A call becomes a Library record only when its
+    // transcript is written, which took up to 80 min on 2026-12-09: until then the owner found it
+    // nowhere here and thought it lost. Shown on the unfiltered first page of All / Recording.
+    const PENDING_DAYS = 3, PENDING_POLL_MS = 5000;
+    let pendingTimer = null, pendingIds = new Set();
+    function stopPending() {
+        if (pendingTimer) { clearInterval(pendingTimer); pendingTimer = null; }
+    }
+    function pendingWanted() {
+        return state && (state.source_type === '' || state.source_type === 'recording')
+            && !state.search && state.page === 1 && !state.category_id && !state.tags.length
+            && !state.since && !state.until;
+    }
+    async function loadPending(ctx) {
+        const box = ctx.mount.querySelector('#rcLibPending');
+        if (!box) return;
+        const clear = () => { box.hidden = true; box.innerHTML = ''; pendingIds = new Set(); stopPending(); };
+        if (!pendingWanted()) { clear(); return; }
+        let rows, active;
+        try {
+            const [d, a] = await Promise.all([
+                R.api.audioDownloads({ source_type: 'recording', transcribed: '0', per_page: 50 }),
+                R.api.transcribeActive(),
+            ]);
+            rows = d.downloads || []; active = a.active || [];
+        } catch (err) {
+            console.warn('[library] pending recordings not loaded:', err && err.message);
+            return;
+        }
+        if (!ctx.isCurrent()) { stopPending(); return; }
+        if (!pendingWanted()) { clear(); return; }
+        const byId = new Map(active.map(e => [Number(e.audio_download_id), e]));
+        const fresh = Date.now() - PENDING_DAYS * 86400000;
+        const shown = rows.filter(d => byId.has(Number(d.id))
+            || Date.parse(String(d.created_at || '').replace(' ', 'T') + 'Z') >= fresh);
+        const nowIds = new Set(shown.map(d => Number(d.id)));
+        // One left the block: its transcript is written, so it is a Library record now.
+        let done = false;
+        pendingIds.forEach(id => { if (!nowIds.has(id)) done = true; });
+        if (!shown.length) { clear(); if (done) load(ctx, true); return; }
+        pendingIds = nowIds;
+        if (done) load(ctx, true);
+        box.hidden = false;
+        box.innerHTML = `<div class="rc-pending">
+            <div class="rc-pending__head rc-mono">${U.esc(T('library.lib.pending.title'))}</div>
+            ${shown.map(d => {
+                const e = byId.get(Number(d.id));
+                const status = e
+                    ? `<i class="fa-solid fa-spinner fa-spin"></i> ${U.esc(T({ diarizing: 'library.aud.stage.diarizing', loading_model: 'library.aud.stage.loadingModel', waiting_gpu: 'library.aud.stage.waitingGpu' }[e.stage] || 'library.aud.stage.transcribing'))}`
+                    : `<i class="fa-regular fa-clock"></i> ${U.esc(T('library.aud.noTranscriptBadge'))}`;
+                return `<a class="rc-pending__row" href="/audio?source_type=recording&transcribed=0">
+                    <i class="fa-solid fa-microphone" aria-hidden="true"></i>
+                    <span class="rc-pending__name">${U.esc(d.title || T('library.lib.pending.untitled'))}</span>
+                    <span class="rc-pending__status rc-mono">${status}</span></a>`;
+            }).join('')}
+            <div class="rc-pending__hint">${U.esc(T('library.lib.pending.hint'))}</div></div>`;
+        if (!pendingTimer) pendingTimer = setInterval(() => {
+            if (!ctx.isCurrent()) { stopPending(); return; }
+            loadPending(ctx);
+        }, PENDING_POLL_MS);
     }
 
     // The archive changed (shell data watch). Selection mode is left alone: a redraw could
@@ -796,5 +860,5 @@
         return `<div class="rc-pager">${prev}<span class="rc-pager__info">${T('library.lib.pager.page', { page: R.i18n.num(page), pages: R.i18n.num(total), total: T('library.lib.pager.total', { count: d.total, num: R.i18n.num(d.total) }) })}</span>${next}</div>`;
     }
 
-    R.views.library = { render, refresh, destroy() { rtStops.forEach(f => f()); rtStops = []; rtRunning = new Map(); listEl = null; state = null; selecting = false; selected = new Set(); curRows = []; curCtx = null; lastKey = null; } };
+    R.views.library = { render, refresh, destroy() { stopPending(); pendingIds = new Set(); rtStops.forEach(f => f()); rtStops = []; rtRunning = new Map(); listEl = null; state = null; selecting = false; selected = new Set(); curRows = []; curCtx = null; lastKey = null; } };
 })();

@@ -204,6 +204,28 @@ class TestSources:
         assert _tx_row(env, tid)["transcript_text"] == TEXT
         assert job.meta["stage"] == "done" and job.meta["progress"] == 100
 
+    def test_library_row_shows_loading_and_waiting_stages(self, env):
+        aid = _library_row(env)
+        job_id = _post(env, {"source": "library", "audio_download_id": aid}).get_json()["job_id"]
+        seen = []
+
+        def stage():
+            return env.client.get("/api/transcribe/active").get_json()["active"][0]["stage"]
+
+        def fake(audio_path, model_name="base", language="uk", progress_callback=None, **kw):
+            progress_callback({"status": "waiting", "progress": 0, "busy_with": "x.mp3"})
+            seen.append(stage())
+            progress_callback({"status": "loading", "progress": 0, "model": "large-v3"})
+            seen.append(stage())
+            progress_callback({"status": "processing", "progress": 10})
+            seen.append(stage())
+            return {"text": TEXT, "language": "uk", "segments": []}
+
+        env.whisper.transcribe_with_progress = fake
+        job = _finish(env, job_id)
+        assert job.state == "completed", job.error
+        assert seen == ["waiting_gpu", "loading_model", "transcribing"]
+
     def test_recording_job_transcribes_the_final_mp3(self, env):
         sid, mp3 = _finalized_recording(env)
         r = _post(env, {"source": "recording", "recording_session_id": sid})
@@ -488,3 +510,134 @@ def test_import_roots_accepts_a_file_inside(monkeypatch, tmp_path):
     inside = root / "дзвінок.mp3"
     assert os.path.normcase(import_roots.resolve_allowed(str(inside))) == \
         os.path.normcase(os.path.realpath(inside))
+
+
+# ============================================================ recording saved to the library
+
+class TestSavedRecordingSharesTheLibraryGuard:
+    """2026-12-09: the save screen transcribed the library row and an MCP `transcribe(source=recording)`
+    8 s later ran a second full pass of the same call. A saved recording is its library row."""
+
+    def _saved(self, env, sid="rec_збережений"):
+        sid, mp3 = _finalized_recording(env, sid=sid)
+        aid = _library_row(env, name=f"{sid}.mp3")
+        with get_db_connection(env.db) as conn:
+            conn.execute("UPDATE audio_downloads SET source_type = 'recording', "
+                         "recording_session_id = ? WHERE id = ?", (sid, aid))
+            conn.commit()
+        return sid, aid
+
+    def test_recording_submit_while_its_library_row_runs_is_409(self, env):
+        sid, aid = self._saved(env)
+        env.client.application  # noqa: B018 - keep the fixture app alive
+        state.active_library_transcriptions[aid] = {"audio_download_id": aid, "stage": "transcribing"}
+        r = _post(env, {"source": "recording", "recording_session_id": sid})
+        assert r.status_code == 409, r.get_data(as_text=True)
+        assert r.get_json()["error_code"] == "ALREADY_RUNNING"
+        assert env.queue.list() == [] if hasattr(env.queue, "list") else True
+
+    def test_recording_job_runs_as_its_library_row(self, env):
+        sid, aid = self._saved(env)
+        r = _post(env, {"source": "recording", "recording_session_id": sid})
+        assert r.status_code == 202, r.get_data(as_text=True)
+        assert env.client.get("/api/transcribe/active").get_json()["active"][0]["audio_download_id"] == aid
+        job = _finish(env, r.get_json()["job_id"])
+        assert job.state == "completed", job.error
+        assert _tx_row(env, job.meta["transcription_id"])["source_type"] == "recording"
+
+
+# ============================================================ upload page: background=1
+
+def _upload(env, background=True, name="Запис дзвінка.m4a"):
+    import io
+    data = {"source_type": "file", "model": "large-v3", "language": "auto",
+            "title": "Нарада про бюджет", "audio": (io.BytesIO(b"fake m4a"), name)}
+    if background:
+        data["background"] = "1"
+    return env.client.post("/api/transcribe", data=data, content_type="multipart/form-data")
+
+
+class TestUploadInBackground:
+    def test_answers_202_at_once_and_the_job_saves_the_record(self, env):
+        r = _upload(env)
+        assert r.status_code == 202, r.get_data(as_text=True)
+        job_id = r.get_json()["job_id"]
+        assert env.whisper.calls == []          # nothing transcribed inside the request
+
+        job = _finish(env, job_id)
+        assert job.state == "completed", job.error
+        row = _tx_row(env, job.result["transcription_id"])
+        assert row["title"] == "Нарада про бюджет"
+        assert row["source_type"] == "file"
+
+    def test_the_job_shows_waiting_for_the_gpu_then_transcribing(self, env):
+        job_id = _upload(env).get_json()["job_id"]
+        seen = []
+
+        def fake(audio_path, model_name="base", language="uk", progress_callback=None, **kw):
+            progress_callback({"status": "waiting", "progress": 0, "busy_with": "подкаст.mp3"})
+            meta = env.queue.get(job_id).meta
+            seen.append((meta["stage"], meta.get("busy_with")))
+            progress_callback({"status": "processing", "progress": 0, "vram_free_gb": 0.7})
+            meta = env.queue.get(job_id).meta
+            seen.append((meta["stage"], meta.get("busy_with"), meta.get("vram_free_gb")))
+            return {"text": TEXT, "language": "uk", "segments": []}
+
+        env.whisper.transcribe_with_progress = fake
+        job = _finish(env, job_id)
+        assert job.state == "completed", job.error
+        assert seen == [("waiting_gpu", "подкаст.mp3"), ("transcribing", None, 0.7)]
+
+    def test_without_the_flag_the_upload_stays_synchronous(self, env):
+        r = _upload(env, background=False)
+        assert r.status_code == 200, r.get_data(as_text=True)
+        assert r.get_json()["transcription_id"]
+        assert [j.kind for j in env.queue.list()] == ["enrichment"]   # no transcription job
+
+    def test_the_job_shows_loading_the_model_then_transcribing(self, env):
+        job_id = _upload(env).get_json()["job_id"]
+        seen = []
+
+        def fake(audio_path, model_name="base", language="uk", progress_callback=None, **kw):
+            progress_callback({"status": "loading", "progress": 0, "model": "large-v3"})
+            meta = env.queue.get(job_id).meta
+            seen.append((meta["stage"], meta.get("loading_model")))
+            progress_callback({"status": "processing", "progress": 0})
+            meta = env.queue.get(job_id).meta
+            seen.append((meta["stage"], meta.get("loading_model")))
+            return {"text": TEXT, "language": "uk", "segments": []}
+
+        env.whisper.transcribe_with_progress = fake
+        job = _finish(env, job_id)
+        assert job.state == "completed", job.error
+        assert seen == [("loading_model", "large-v3"), ("transcribing", None)]
+
+    def test_whisper_percent_maps_onto_the_job_scale(self, env):
+        # whisper reports 0..100; the job keeps 5..70 for it, so half of whisper is 37.
+        job_id = _upload(env).get_json()["job_id"]
+        seen = []
+
+        def fake(audio_path, model_name="base", language="uk", progress_callback=None, **kw):
+            for pct in (0, 50, 100):
+                progress_callback({"status": "processing", "progress": pct})
+                seen.append(env.queue.get(job_id).meta["progress"])
+            return {"text": TEXT, "language": "uk", "segments": []}
+
+        env.whisper.transcribe_with_progress = fake
+        job = _finish(env, job_id)
+        assert job.state == "completed", job.error
+        assert seen == [5, 37, 70]
+
+    def test_two_uploads_in_flight_are_two_jobs_and_both_are_transcribed(self, env):
+        first = _upload(env, name="Дзвінок з клієнтом.m4a")
+        second = _upload(env, name="Планірка з Андрієм.m4a")
+        assert first.status_code == 202 and second.status_code == 202, second.get_data(as_text=True)
+        a, b = first.get_json(), second.get_json()
+        assert a["job_id"] != b["job_id"], "the second upload joined the first upload's job"
+        assert b["created"] is True
+
+        env.executor.run_all()
+        for job_id in (a["job_id"], b["job_id"]):
+            job = env.queue.get(job_id)
+            assert job.state == "completed", job.error
+        assert len(set(env.whisper.calls)) == 2

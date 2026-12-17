@@ -1681,7 +1681,7 @@ def test_v69_data_generation_upgrades_a_v68_db(tmp_path: Path):
                                     "AND name LIKE 'datagen_%'").fetchall():
             conn.execute(f"DROP TRIGGER {name}")
         conn.execute("DROP TABLE data_generation")
-        conn.execute("DELETE FROM schema_versions WHERE version = 69")
+        conn.execute("DELETE FROM schema_versions WHERE version >= 69")
         conn.execute("INSERT INTO transcriptions (source_type, source_name) VALUES ('file', 'old')")
         conn.commit()
     finally:
@@ -1696,5 +1696,24 @@ def test_v69_data_generation_upgrades_a_v68_db(tmp_path: Path):
         assert conn.execute("SELECT gen FROM data_generation").fetchone()[0] == 1
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("INSERT INTO data_generation (id, gen) VALUES (2, 0)")
+    finally:
+        conn.close()
+
+
+def test_v70_file_path_index_upgrades_a_v69_db(tmp_path: Path):
+    db = str(tmp_path / 'test.db')
+    init_database(db)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("DROP INDEX idx_transcriptions_file_path")
+        conn.execute("DELETE FROM schema_versions WHERE version >= 70")
+        conn.commit()
+    finally:
+        conn.close()
+    init_database(db)
+    conn = sqlite3.connect(db)
+    try:
+        assert _schema_version(conn) >= 70
+        assert [r[2] for r in conn.execute("PRAGMA index_info(idx_transcriptions_file_path)")] == ['file_path']
     finally:
         conn.close()

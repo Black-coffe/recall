@@ -330,7 +330,7 @@
         if (!row) return;
         const actions = row.querySelector('.rc-aud__actions');
         if (!actions) return;
-        const stage = entry && entry.stage === 'diarizing' ? T('library.aud.stage.diarizing') : T('library.aud.stage.transcribing');
+        const stage = T({ diarizing: 'library.aud.stage.diarizing', loading_model: 'library.aud.stage.loadingModel', waiting_gpu: 'library.aud.stage.waitingGpu' }[entry && entry.stage] || 'library.aud.stage.transcribing');
         let pill = actions.querySelector('[data-act="tr-status"]');
         if (pill) { pill.querySelector('.rc-tr-stage').textContent = stage; return; }
         // we replace «Транскрибувати» / «Транскрипт» with a static status pill

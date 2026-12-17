@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from datetime import datetime
 
 from flask import Blueprint, current_app, g, jsonify, request, send_file
@@ -113,7 +114,9 @@ def resolve_file_source() -> tuple[str, str, dict]:
     if not filename.endswith(f'.{original_ext}'):
         filename = f"{filename}.{original_ext}"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{timestamp}_{filename}"
+    # The short random part keeps two uploads of one second apart: Cyrillic names reduce to the
+    # same secure_filename, and one saved path per upload is what keys its background job.
+    filename = f"{timestamp}_{uuid.uuid4().hex[:8]}_{filename}"
     upload_dir = current_app.config['UPLOAD_FOLDER']
     filepath = safe_path_within(upload_dir, os.path.join(upload_dir, filename))
     if filepath is None:
@@ -153,7 +156,10 @@ _SOURCE_RESOLVERS = {
 
 @transcription_bp.route('/api/transcribe', methods=['POST'])
 def transcribe():
-    """Transcribe audio (file upload or YouTube via download_id), synchronously."""
+    """Transcribe audio (file upload or YouTube via download_id), synchronously.
+
+    A file upload with ``background=1`` is queued as a ``transcription`` job instead: 202 with
+    its ``job_id`` (``GET /api/jobs/<id>`` gives the stage)."""
     logger.info(f"=== DEBUG /api/transcribe ===")
     logger.info(f"request.form: {dict(request.form)}")
     logger.info(f"request.files keys: {list(request.files.keys())}")
@@ -189,6 +195,14 @@ def transcribe():
         description=form_description,
         recording_session_id=request.form.get('recording_session_id'),
     )
+    if source_type == 'file' and request.form.get('background', '').lower() in ('1', 'true', 'yes'):
+        # The upload page: answer as soon as the file is saved and poll the job for its stage
+        # (waiting for the GPU / transcribing / ...) instead of holding the request open.
+        try:
+            out = transcription_run.submit(params, resolved)
+        except transcription_run.TranscribeError as e:
+            return jsonify(e.async_body()), e.status
+        return jsonify({"success": True, **out}), 202
     try:
         result = transcription_run.run(params, resolved)
     except transcription_run.TranscribeError as e:
@@ -411,6 +425,13 @@ def get_history():
                          WHERE m.transcription_id = t.id) AS speaker_count'''
         if deleted_only:
             cols += ', t.deleted_at'
+        # The page's ids first, then its rows: sorting the whole filtered set with the preview
+        # columns read every matching transcript from disk (17k rows, ~1 GB DB) - a cold first
+        # load took 3-14 s and hit the UI's 15 s GET timeout (2026-12-09). The id tie-break
+        # keeps pages stable for records sharing a second.
+        def page_ids(where: str) -> str:
+            return (f'SELECT t.id FROM transcriptions t {where}{extra_sql} '
+                    'ORDER BY t.created_at DESC, t.id DESC LIMIT ? OFFSET ?')
         if fts_query:
             select_sql = f'''
                 SELECT {cols},
@@ -418,10 +439,8 @@ def get_history():
                         FROM transcriptions_fts
                         WHERE transcriptions_fts MATCH ? AND rowid = t.id) as transcript_preview
                 FROM transcriptions t
-                {where_sql.replace('id IN', 't.id IN')}{extra_sql}
-                ORDER BY t.created_at DESC
-                LIMIT ?
-                OFFSET ?
+                WHERE t.id IN ({page_ids(where_sql.replace('id IN', 't.id IN'))})
+                ORDER BY t.created_at DESC, t.id DESC
             '''
             transcriptions = c.execute(
                 select_sql, [fts_query] + params + extra_params + [per_page, offset]).fetchall()
@@ -433,10 +452,8 @@ def get_history():
                 SELECT {cols},
                        SUBSTR(t.transcript_text, 1, 200) as transcript_preview
                 FROM transcriptions t
-                {where_sql}{extra_sql}
-                ORDER BY t.created_at DESC
-                LIMIT ?
-                OFFSET ?
+                WHERE t.id IN ({page_ids(where_sql)})
+                ORDER BY t.created_at DESC, t.id DESC
             '''
             transcriptions = c.execute(
                 select_sql, params + extra_params + [per_page, offset]).fetchall()

@@ -16,6 +16,7 @@ import logging
 import subprocess
 import tempfile
 import shutil
+import contextlib
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -27,10 +28,25 @@ import psutil
 import torch
 from pydub import AudioSegment
 
+from app.services import gpu_idle
 from app.utils.proc import NO_WINDOW, silence_openai_whisper_console_windows
 
 
 logger = logging.getLogger(__name__)
+
+
+def explain_transcription_error(exc: BaseException) -> str:
+    """The text the owner sees for a failed transcription.
+
+    A CUDA context that outlived a GPU driver update fails every call with
+    "CUDA failed with error unknown error" (CTranslate2) or "CUDA error: unknown
+    error" (torch) until the process restarts: say that instead of the raw text.
+    """
+    msg = str(exc)
+    if "cuda" in msg.lower() and "unknown error" in msg.lower():
+        from app.core.i18n import tr
+        return tr("svc_media.tx.err.gpu_stale")
+    return msg
 
 
 # ============================================================================
@@ -63,6 +79,32 @@ FASTER_MODELS_META = {
 }
 # Bare aliases that duplicate a canonical model — hidden from the catalog.
 FASTER_MODEL_ALIASES = {"large", "turbo"}
+
+
+def _vram_used_total() -> Optional[tuple]:
+    """Device-wide GPU memory ``(used_gb, total_gb)``, or ``None``; never raises (diagnostics only).
+
+    Through nvidia-smi, not ``torch.cuda.mem_get_info``: under the Windows WDDM driver the
+    latter does not see other programs (it said 1.2 GB used while nvidia-smi said 17 GB)."""
+    try:
+        out = subprocess.run(
+            ['nvidia-smi', '--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW,
+        ).stdout.strip().splitlines()[0]
+        used, total = (float(x) / 1024 for x in out.split(','))
+        return used, total
+    except Exception as e:  # noqa: BLE001 - a log line must not break a transcription
+        logger.debug("VRAM query failed: %s", e)
+        return None
+
+
+def _vram_summary() -> str:
+    """Device-wide GPU memory as ``used/total GB (free X GB)``; ``unknown`` when unreadable."""
+    vt = _vram_used_total()
+    if vt is None:
+        return "unknown"
+    used, total = vt
+    return f"{used:.1f}/{total:.1f} GB used (free {total - used:.1f} GB)"
 
 
 def _hf_models_map():
@@ -234,6 +276,20 @@ class FasterWhisperBackend(WhisperBackend):
         logger.info(f"[faster-whisper] Loading {fw_name} on {device} (compute_type={compute_type})")
         model = self._WhisperModel(fw_name, device=device, compute_type=compute_type)
         return model
+
+    def unload(self, model_handle: Any) -> None:
+        """Release the CTranslate2 weights now, not whenever the last reference goes.
+
+        ``WhisperModel.model`` is a ``ctranslate2.models.Whisper``; its ``unload_model()`` frees
+        the weights on the device. A failure is logged and the caller drops the handle anyway."""
+        inner = getattr(model_handle, "model", None)
+        unload_model = getattr(inner, "unload_model", None)
+        if callable(unload_model):
+            try:
+                unload_model()
+            except Exception:  # noqa: BLE001 - dropping the handle still frees it later
+                logger.warning("[faster-whisper] unload_model failed; dropping the handle", exc_info=True)
+        del model_handle
 
     @staticmethod
     def _decode_kwargs(model_handle, decode_options: Optional[Dict], batched: bool,
@@ -456,6 +512,8 @@ class ModernWhisperManager:
         # per-thread model instances.
         max_parallel = max(1, int(os.environ.get("WHISPER_MAX_PARALLEL", "1")))
         self._inference_semaphore = threading.Semaphore(max_parallel)
+        # File name of the pass holding the semaphore (for "waiting for the GPU: X").
+        self._inference_holder: Optional[str] = None
 
         # Backend
         self._backend_name = (backend or _select_default_backend()).lower()
@@ -472,8 +530,12 @@ class ModernWhisperManager:
         # models: 'small' (live) and 'medium' (full) coexist peacefully, there is no swap
         # in the normal flow at all. On 24GB VRAM this is well within limits.
         self.models_dir = Path.home() / ".cache" / "whisper"
-        self._cache_size = max(1, int(os.environ.get("WHISPER_MODEL_CACHE_SIZE", "3")))
+        self._cache_size = max(1, int(os.environ.get("WHISPER_MODEL_CACHE_SIZE", "2")))
         self._models: "OrderedDict[str, Any]" = OrderedDict()  # name -> handle, LRU (oldest on the left)
+        # One gpu_idle.IdleSlot per model name: passes running on it and its last use. The idle
+        # sweep, LRU eviction and reset_cuda all leave a model with a pass running alone.
+        self._slots: Dict[str, gpu_idle.IdleSlot] = {}
+        self._slots_lock = threading.Lock()
         # For backward compatibility — they point to the last used model.
         self.current_model: Optional[Any] = None
         self.current_model_name: Optional[str] = None
@@ -606,38 +668,81 @@ class ModernWhisperManager:
             logger.error(f"Model download error: {e}")
             return False
 
+    def _slot(self, model_name: str) -> gpu_idle.IdleSlot:
+        with self._slots_lock:
+            slot = self._slots.get(model_name)
+            if slot is None:
+                slot = self._slots[model_name] = gpu_idle.IdleSlot(f"whisper {model_name}")
+            return slot
+
+    def loaded_models(self) -> List[str]:
+        """Names of the models in the cache, oldest use first."""
+        with self._load_lock:
+            return list(self._models)
+
+    def _teardown(self, name: str) -> None:
+        """Remove ``name`` from the cache and release it. Under _load_lock.
+
+        The one teardown of eviction, idle unload and reset_cuda. synchronize() before and the
+        caller's gc.collect()/empty_cache() after let unfinished GPU work and Python reference
+        cycles resolve around the native CTranslate2 destructor instead of intersecting with it,
+        which lowers the chance of a native crash. The handle leaves the cache even when the
+        backend's unload raises."""
+        handle = self._models.pop(name)
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+            except Exception:  # noqa: BLE001 - teardown goes on regardless
+                logger.debug("cuda synchronize before unloading %s failed", name, exc_info=True)
+        try:
+            self._backend.unload(handle)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Error unloading model {name}: {e}")
+        if self.current_model is handle:
+            self.current_model = None
+            self.current_model_name = None
+        del handle  # last reference → the CTranslate2 destructor runs here
+
+    def _idle_models(self, max_idle_s: Optional[float] = None, now: Optional[float] = None) -> List[str]:
+        """Cached models with no pass running (and idle ``max_idle_s`` when given), oldest first."""
+        names = []
+        for name in self._models:
+            slot = self._slot(name)
+            with slot.lock:
+                if slot.in_use:
+                    continue
+                if max_idle_s is not None and not slot.idle_for(max_idle_s, now):
+                    continue
+            names.append(name)
+        return names
+
+    @staticmethod
+    def _free_cuda() -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001 - the next unload tries again
+                logger.debug("empty_cache after unloading failed", exc_info=True)
+
     def _evict_to_fit(self) -> None:
         """Free space in the cache for a new model (LRU eviction). Under _load_lock.
 
-        Before destroying a CUDA model we call synchronize(); afterwards — gc.collect()
-        and empty_cache(). We want any unfinished GPU work and Python
-        reference cycles to resolve around the native CTranslate2 destructor, rather than
-        intersect with it — this lowers the chance of a native process crash on eviction.
-        In the normal flow (record→live 'small' → full 'medium') no eviction happens:
-        both models live peacefully in the cache."""
+        A model with a pass running is never evicted: when every cached model is busy, the
+        cache holds one more until a pass ends. In the normal flow (live turbo + full large-v3)
+        no eviction happens: both models live in the cache."""
         evicted = False
         while len(self._models) >= self._cache_size:
-            old_name = next(iter(self._models))
-            old_handle = self._models.pop(old_name)
-            logger.info(f"Evicting cached model {old_name} (cache size limit {self._cache_size})")
-            if torch.cuda.is_available():
-                try:
-                    torch.cuda.synchronize()
-                except Exception:
-                    pass
-            try:
-                self._backend.unload(old_handle)
-            except Exception as e:
-                logger.warning(f"Error unloading model {old_name}: {e}")
-            del old_handle  # last reference → the CTranslate2 destructor runs here
+            idle = self._idle_models()
+            if not idle:
+                logger.info("Cache over its size %d: every cached model has a pass running",
+                            self._cache_size)
+                break
+            logger.info(f"Evicting cached model {idle[0]} (cache size limit {self._cache_size})")
+            self._teardown(idle[0])
             evicted = True
         if evicted:
-            gc.collect()
-            if torch.cuda.is_available():
-                try:
-                    torch.cuda.empty_cache()
-                except Exception:
-                    pass
+            self._free_cuda()
 
     def _is_valid_model(self, name: str) -> bool:
         """Whether we know this model: curated models_info OR the dynamic
@@ -661,6 +766,7 @@ class ModernWhisperManager:
                 cached = self._models.get(model_name)
                 if cached is not None:
                     self._models.move_to_end(model_name)
+                    self._slot(model_name).touch()
                     self.current_model = cached
                     self.current_model_name = model_name
                     logger.debug(f"Model {model_name} already loaded (cached)")
@@ -679,6 +785,7 @@ class ModernWhisperManager:
                 logger.info(f"Loading model {model_name} via {self._backend.name}...")
                 handle = self._backend.load(model_name, self.device)
                 self._models[model_name] = handle
+                self._slot(model_name).touch()
                 self.current_model = handle
                 self.current_model_name = model_name
 
@@ -696,6 +803,7 @@ class ModernWhisperManager:
                 try:
                     handle = self._backend.load(model_name, "cpu")
                     self._models[model_name] = handle
+                    self._slot(model_name).touch()
                     self.current_model = handle
                     self.current_model_name = model_name
                     logger.info(f"Model {model_name} loaded on CPU (fallback)")
@@ -738,45 +846,13 @@ class ModernWhisperManager:
                 logger.error(error_msg)
                 return {"error": error_msg}
 
-            # Model load — a short critical section
-            model_handle = self.load_model(model_name)
-            if model_handle is None:
-                return {"error": f"Failed to load model {model_name}"}
-
-            file_size_mb = os.path.getsize(audio_path) / (1024 * 1024)
-            duration_seconds = self._get_duration_ffprobe(audio_path)
-            logger.info(f"Transcribing {file_size_mb:.1f}MB ({duration_seconds:.1f}s) via {self._backend.name}")
-
-            if progress_callback:
-                progress_callback({"status": "processing", "progress": 0, "message": "Starting transcription..."})
-
-            # The transcription itself — parallel (semaphore)
-            with self._inference_semaphore:
-                # Local reference: if someone changes current_model in parallel, our handle will not vanish.
-                local_handle = model_handle
-
-                start = time.time()
-                if self._backend.name == "faster" and duration_seconds > 600 and self._backend.supports_batched():
-                    # Long file + faster backend: use BatchedInferencePipeline.
-                    result = self._backend.transcribe_batched(
-                        local_handle, audio_path, language, task,
-                        batch_size=8, progress_callback=progress_callback,
-                        decode_options=decode_options,
-                    )
-                elif self._backend.name == "openai" and duration_seconds > 600:
-                    # OpenAI backend on long files — the old manual slicing via pydub.
-                    if decode_options:
-                        logger.debug("openai backend ignores decode_options %s", sorted(decode_options))
-                    result = self._transcribe_chunked_openai(
-                        local_handle, audio_path, language, task, progress_callback,
-                    )
-                else:
-                    result = self._backend.transcribe(
-                        local_handle, audio_path, language, task, progress_callback,
-                        decode_options=decode_options,
-                    )
-                elapsed = time.time() - start
-                logger.info(f"Transcription completed in {elapsed:.1f}s ({duration_seconds / max(elapsed, 0.001):.1f}x realtime)")
+            # The pass holds its model from before the load to the end of inference: the idle
+            # sweep, LRU eviction and reset_cuda leave it alone all that time.
+            with self._slot(model_name).use():
+                result, duration_seconds = self._run_pass(
+                    audio_path, model_name, language, task, progress_callback, decode_options)
+            if duration_seconds is None:   # the model did not load
+                return result
 
             if progress_callback:
                 progress_callback({"status": "completed", "progress": 100, "message": "Transcription completed!"})
@@ -797,9 +873,104 @@ class ModernWhisperManager:
             return formatted
 
         except Exception as e:
-            error_msg = str(e)
-            logger.error(f"Transcription error: {error_msg}", exc_info=True)
-            return {"error": error_msg}
+            logger.error(f"Transcription error: {e}", exc_info=True)
+            return {"error": explain_transcription_error(e)}
+
+    def _run_pass(self, audio_path, model_name, language, task, progress_callback, decode_options):
+        """Load (reporting it when the model is not cached) and transcribe; ``(result, duration)``,
+        ``({"error": ...}, None)`` when the model does not load."""
+        if progress_callback and model_name not in self._models:
+            # After an idle unload (or at the first use) the model loads again: tens of seconds
+            # for large-v3. Say so, instead of a progress bar that does not move.
+            progress_callback({"status": "loading", "progress": 0, "model": model_name,
+                               "message": f"Loading model {model_name}..."})
+        # Model load — a short critical section
+        model_handle = self.load_model(model_name)
+        if model_handle is None:
+            return {"error": f"Failed to load model {model_name}"}, None
+
+        file_size_mb = os.path.getsize(audio_path) / (1024 * 1024)
+        duration_seconds = self._get_duration_ffprobe(audio_path)
+        logger.info(f"Transcribing {file_size_mb:.1f}MB ({duration_seconds:.1f}s) via {self._backend.name}")
+        if duration_seconds > 60:
+            # Device-wide VRAM (other programs included): a full GPU spills to system memory
+            # and a pass slows from ~40x to ~1x realtime (2026-12-09, 73 min for an 86-min call).
+            logger.info("GPU memory at start: %s", _vram_summary())
+
+        # The transcription itself — under the semaphore. A pass that has to wait for it says
+        # so (status "waiting", with what holds the GPU), so a caller can show "waiting for
+        # the GPU" instead of a progress bar that does not move.
+        with self._inference_slot(audio_path, progress_callback):
+            if progress_callback:
+                progress_callback({"status": "processing", "progress": 0,
+                                   "message": "Starting transcription...",
+                                   # nvidia-smi costs ~0.1 s: not on short live-preview chunks
+                                   "vram_free_gb": self._vram_free_gb() if duration_seconds > 60 else None})
+            # Local reference: if someone changes current_model in parallel, our handle will not vanish.
+            local_handle = model_handle
+
+            start = time.time()
+            if self._backend.name == "faster" and duration_seconds > 600 and self._backend.supports_batched():
+                # Long file + faster backend: use BatchedInferencePipeline.
+                result = self._backend.transcribe_batched(
+                    local_handle, audio_path, language, task,
+                    batch_size=8, progress_callback=progress_callback,
+                    decode_options=decode_options,
+                )
+            elif self._backend.name == "openai" and duration_seconds > 600:
+                # OpenAI backend on long files — the old manual slicing via pydub.
+                if decode_options:
+                    logger.debug("openai backend ignores decode_options %s", sorted(decode_options))
+                result = self._transcribe_chunked_openai(
+                    local_handle, audio_path, language, task, progress_callback,
+                )
+            else:
+                result = self._backend.transcribe(
+                    local_handle, audio_path, language, task, progress_callback,
+                    decode_options=decode_options,
+                )
+            elapsed = time.time() - start
+            logger.info(f"Transcription completed in {elapsed:.1f}s ({duration_seconds / max(elapsed, 0.001):.1f}x realtime)")
+        return result, duration_seconds
+
+    def unload_idle(self, max_idle_s: float, *, now: Optional[float] = None) -> List[str]:
+        """Unload cached models unused for ``max_idle_s`` and with no pass running; their names.
+
+        Called by the gpu_idle sweep (which frees the CUDA caches after it)."""
+        if max_idle_s <= 0:
+            return []
+        with self._load_lock:
+            dropped = self._idle_models(max_idle_s, now)
+            for name in dropped:
+                self._teardown(name)
+                logger.info("Unloaded whisper model %s after %.1f min idle", name, max_idle_s / 60)
+        return dropped
+
+    @contextlib.contextmanager
+    def _inference_slot(self, audio_path: str, progress_callback: Optional[Callable] = None):
+        """Hold ``_inference_semaphore``; report ``status: waiting`` first when it is taken."""
+        if not self._inference_semaphore.acquire(blocking=False):
+            holder = self._inference_holder
+            logger.debug("Waiting for the GPU: %s is being transcribed", holder or "another pass")
+            if progress_callback:
+                try:
+                    progress_callback({"status": "waiting", "progress": 0,
+                                       "message": "Waiting for the GPU", "busy_with": holder})
+                except Exception:  # noqa: BLE001 - a status line must not lose the pass
+                    logger.debug("waiting callback failed", exc_info=True)
+            self._inference_semaphore.acquire()
+        prev = self._inference_holder
+        self._inference_holder = os.path.basename(audio_path)
+        try:
+            yield
+        finally:
+            self._inference_holder = prev
+            self._inference_semaphore.release()
+
+    @staticmethod
+    def _vram_free_gb() -> Optional[float]:
+        vt = _vram_used_total()
+        return round(vt[1] - vt[0], 1) if vt is not None else None
 
     # -----------------------------------------------------------
     # OpenAI backend chunked fallback (only for long files on the old backend)
@@ -930,22 +1101,15 @@ class ModernWhisperManager:
         return info
 
     def reset_cuda(self):
-        """Force reset CUDA to recover from errors. Unloads ALL models."""
+        """Force reset CUDA to recover from errors. Unloads every model with no pass running:
+        a model under a running pass stays (taking it would crash that pass)."""
         with self._load_lock:
             try:
-                if torch.cuda.is_available():
-                    try:
-                        torch.cuda.synchronize()
-                    except Exception:
-                        pass
-                for name, handle in list(self._models.items()):
-                    try:
-                        self._backend.unload(handle)
-                    except Exception:
-                        pass
-                self._models.clear()
-                self.current_model = None
-                self.current_model_name = None
+                for name in self._idle_models():
+                    self._teardown(name)
+                if not self._models:
+                    self.current_model = None
+                    self.current_model_name = None
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()

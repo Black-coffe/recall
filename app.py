@@ -586,7 +586,6 @@ def check_ffmpeg_on_startup():
 def cleanup():
     """Clean up resources on shutdown"""
     logger.info("Application shutting down...")
-    system_monitor.stop()
     if file_cleanup is not None:
         file_cleanup.stop()
     executor.shutdown(wait=True)
@@ -617,8 +616,7 @@ try:
 except Exception as _e:
     logger.warning("Failed to check the vector search scale: %s", _e)
 
-# Start the background system monitor (Phase 2)
-system_monitor.start()
+# The system monitor runs no loop: /api/system_stats samples on request (gpu-idle-release-1217).
 
 # Check for model updates (faster-whisper) — staleness-gated, once per ~2 weeks.
 # No cron: a background daemon at startup if it has not been checked for a while. The header shows
@@ -630,11 +628,9 @@ try:
 except Exception as _e:
     logger.warning("Failed to start the model update check: %s", _e)
 
-# Warm up the whisper model at startup: without this the first /api/transcribe
-# hangs on "Loading model..." inside the HTTP request (30-60s+), clients with a
-# sensible timeout retry — a typical source of transcription duplicates (see
-# the anti-dup guard in app/blueprints/transcription.py transcribe()). A background
-# daemon thread, does not block boot; RECALL_PRELOAD_WHISPER=0 — disable.
+# Optional warm-up of the whisper model at startup (RECALL_PRELOAD_WHISPER=1). Off by default
+# since 2026-12-17: a preloaded large-v3 held VRAM before anything asked for it; the upload page
+# runs as a job and shows "loading the model" instead of hanging inside the HTTP request.
 #
 # config-registry-fix-r3-01: the state cycle (loading → ready|failed|disabled)
 # and the criterion "the warmed-up model is still in the cache" (not current_model_name, finding
@@ -644,6 +640,16 @@ except Exception as _e:
 # 'failed' INSIDE the function itself.
 from app.services.whisper_preload import start_tracked_preload
 start_tracked_preload(whisper_manager, _state.робота)
+
+# GPU models (whisper, pyannote, e5, reranker) unload after RECALL_GPU_IDLE_UNLOAD_MIN of idle
+# time (default 2, never during a recording) so a lazily loaded model does not hold VRAM
+# forever; 0 = keep them loaded. e5, the reranker and pyannote register their own slots.
+from app.services import gpu_idle as _gpu_idle
+# The loaded probe reads the cache keys without _load_lock (as get_system_info does): a stats
+# request must not wait for a model load to finish.
+_gpu_idle.register('whisper', lambda max_idle_s: bool(whisper_manager.unload_idle(max_idle_s)),
+                   loaded=lambda: [f"whisper {name}" for name in list(whisper_manager._models)])
+_gpu_idle.start_sweeper()
 
 # Auto-cleanup of old files (Phase 6.3): only if AUTO_CLEANUP_ENABLED=true in env.
 # Off by default — so a local user does not accidentally lose files.

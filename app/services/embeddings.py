@@ -33,13 +33,14 @@ import logging
 import os
 import re
 import sqlite3
-import threading
 from datetime import datetime
 from typing import Optional
 
 import numpy as np
 
 from app.db.connection import get_db_connection
+
+from app.services import gpu_idle
 # Single taxonomy resolver (contract C2): we take ONLY `norm_name` from here;
 # the module is stdlib-only, no torch/flask, so the import is safe for the stdio MCP too.
 from app.services import categories as _categories
@@ -179,8 +180,6 @@ _SEG_OVERLAP_CHARS = 150   # overlap ONLY when the limit cut the chunk (the thou
                            # natural boundary overlap is harmful: it pulls into the
                            # new chunk a thought that has already ended
 
-_model = None
-_model_lock = threading.Lock()
 _unavailable_reason: Optional[str] = None
 
 # --- T6.6: vector search scale monitoring (observation only, NOT ANN) ---
@@ -276,38 +275,47 @@ def _apply_max_seq(model) -> int:
     return model.max_seq_length
 
 
+def _load_model():
+    import torch
+    from sentence_transformers import SentenceTransformer
+    device = os.environ.get("EMBED_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
+    logger.info("[embeddings] Loading %s on %s …", EMBED_MODEL, device)
+    t0 = datetime.now()
+    # use_safetensors=True guarantees we will NOT fall into torch.load(.bin), which
+    # transformers blocks on torch<2.6 (see the comment next to EMBED_MODEL).
+    model = SentenceTransformer(
+        EMBED_MODEL, device=device, model_kwargs={"use_safetensors": True},
+    )
+    _apply_model_dim(model)
+    _apply_max_seq(model)
+    logger.info("[embeddings] Model ready in %.1fs (dim=%d, max_seq=%s)",
+                (datetime.now() - t0).total_seconds(), EMBED_DIM,
+                getattr(model, "max_seq_length", "?"))
+    return model
+
+
+# e5 lives in a gpu_idle slot: loaded on the first encode, unloaded after the idle grace
+# (never mid-encode, never during a recording), loaded again by the next encode.
+_slot = gpu_idle.ModelSlot("embeddings", _load_model)
+
+
 def _get_model():
-    global _model
-    if _model is not None:
-        return _model
-    with _model_lock:
-        if _model is not None:
-            return _model
-        import torch
-        from sentence_transformers import SentenceTransformer
-        device = os.environ.get("EMBED_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
-        logger.info("[embeddings] Loading %s on %s …", EMBED_MODEL, device)
-        t0 = datetime.now()
-        # use_safetensors=True guarantees we will NOT fall into torch.load(.bin), which
-        # transformers blocks on torch<2.6 (see the comment next to EMBED_MODEL).
-        _model = SentenceTransformer(
-            EMBED_MODEL, device=device, model_kwargs={"use_safetensors": True},
-        )
-        _apply_model_dim(_model)
-        _apply_max_seq(_model)
-        logger.info("[embeddings] Model ready in %.1fs (dim=%d, max_seq=%s)",
-                    (datetime.now() - t0).total_seconds(), EMBED_DIM,
-                    getattr(_model, "max_seq_length", "?"))
-        return _model
+    """The loaded e5 model (loads it when absent). Encode through ``_slot.use()``."""
+    return _slot.get()
 
 
 def _encode(texts: list[str], batch_size: int = 32) -> np.ndarray:
-    model = _get_model()
-    vecs = model.encode(
-        texts, batch_size=batch_size, normalize_embeddings=True,
-        show_progress_bar=False, convert_to_numpy=True,
-    )
+    with _slot.use() as model:
+        vecs = model.encode(
+            texts, batch_size=batch_size, normalize_embeddings=True,
+            show_progress_bar=False, convert_to_numpy=True,
+        )
     return np.asarray(vecs, dtype=np.float32)
+
+
+def unload_if_idle(max_idle_s: float) -> bool:
+    """Unload e5 after ``max_idle_s`` without use (gpu_idle sweep); the next encode reloads it."""
+    return _slot.unload_if_idle(max_idle_s)
 
 
 def embed_texts(texts: list[str], batch_size: int = 32) -> np.ndarray:
