@@ -426,7 +426,7 @@ def get_history():
         if deleted_only:
             cols += ', t.deleted_at'
         # The page's ids first, then its rows: sorting the whole filtered set with the preview
-        # columns read every matching transcript from disk (17k rows, ~1 GB DB) - a cold first
+        # columns read every matching transcript from disk - a cold first
         # load took 3-14 s and hit the UI's 15 s GET timeout (2026-12-09). The id tie-break
         # keeps pages stable for records sharing a second.
         def page_ids(where: str) -> str:
